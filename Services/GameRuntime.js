@@ -823,6 +823,117 @@
         log('info', '[内存诊断] 清理后: ' + JSON.stringify(window.__emuMemoryDiag()));
     };
 
+    // MARK: - 动态内存管家：按代理占用分档调节加载与清理
+    // WebKit 里没有 performance.memory，JS 读不到 WebContent 进程的真实占用，
+    // 这里用代理指标：图片像素估算（__emuMemoryDiag）+ 音频 PCM 估算 +
+    // 原生侧每 5 秒喂进来的整机可用内存（window.__emuFreeMemoryMB）。
+    // 代理值不是真值，阈值按它定，实测后再调。
+    let governorLastRun = 0;
+    let governorBackoffUntil = 0;
+
+    function audioMiB() {
+        // WebAudio 解码后按 32-bit float 存：时长 × 采样率 × 声道 × 4 字节。
+        // 只做估算：字段不存在时按 0 计，绝不阻塞游戏。
+        let bytes = 0;
+        try {
+            const am = window.AudioManager;
+            if (!am) return 0;
+            const buffers = [];
+            for (const prop of ['_bgmBuffer', '_bgsBuffer', '_meBuffer']) {
+                const wa = am[prop];
+                if (wa?._buffer) buffers.push(wa._buffer);
+            }
+            if (Array.isArray(am._seBuffers)) {
+                for (const wa of am._seBuffers) if (wa?._buffer) buffers.push(wa._buffer);
+            }
+            for (const buf of buffers) {
+                const seconds = Number(buf.duration) || 0;
+                const rate = Number(buf.sampleRate) || 0;
+                const channels = Number(buf.numberOfChannels) || 0;
+                bytes += seconds * rate * channels * 4;
+            }
+        } catch (_) {}
+        return bytes / 1048576;
+    }
+
+    function releaseIdleAudioBuffers() {
+        // 只放当前没在播的 buffer；在播的 BGM/BGS/ME/SE 一律不动。
+        // 解码完成到开始播放是同步衔接，误伤窗口可忽略。
+        let released = 0;
+        try {
+            const am = window.AudioManager;
+            if (!am) return 0;
+            const release = (wa) => {
+                if (!wa || typeof wa.isPlaying !== 'function' || wa.isPlaying()) return;
+                if (wa._buffer) {
+                    wa._buffer = null;
+                    wa._data = null;
+                    if (Array.isArray(wa._loadListeners)) wa._loadListeners.length = 0;
+                    released++;
+                }
+            };
+            for (const prop of ['_bgmBuffer', '_bgsBuffer', '_meBuffer']) release(am[prop]);
+            if (Array.isArray(am._seBuffers)) for (const wa of am._seBuffers) release(wa);
+        } catch (_) {}
+        return released;
+    }
+
+    function memoryGovernor(force = false) {
+        if (!window.SceneManager || document.hidden || hostPaused) return null;
+        const now = Date.now();
+        if (!force && now - governorLastRun < 2000) return null;
+        if (!force && now < governorBackoffUntil) return null;
+        governorLastRun = now;
+        let diag = null;
+        try { diag = window.__emuMemoryDiag(); } catch (_) { return null; }
+        if (!diag) return null;
+        const imageMiB = diag.pixelMiB || 0;
+        const audio = audioMiB();
+        const total = imageMiB + audio;
+        // 有大内存权限时各档翻倍（与 ImageCache.limit 的 12MB/32MB 分档一致）。
+        const scale = window.__emuIncreasedMemoryLimit ? 2 : 1;
+        const yellowAt = 120 * scale;
+        const redAt = 200 * scale;
+        const freeMiB = typeof window.__emuFreeMemoryMB === 'number' ? window.__emuFreeMemoryMB : null;
+        const freeLow = freeMiB !== null && freeMiB < 300;
+        const tightenCache = (mb) => {
+            try {
+                if (window.ImageCache && typeof window.ImageCache.limit === 'number') {
+                    window.ImageCache.limit = Math.min(window.ImageCache.limit, mb * 1000 * 1000);
+                }
+                window.ImageManager?._imageCache?._truncateCache?.();
+            } catch (_) {}
+        };
+        const usage = '代理占用 ~' + Math.round(total) + 'MB（图片 ~' + Math.round(imageMiB) + 'MB，音频 ~' + Math.round(audio) + 'MB' +
+            (freeMiB !== null ? '，整机可用 ' + Math.round(freeMiB) + 'MB' : '') + '）';
+        if (total < yellowAt && !freeLow) {
+            return {tier: 'green', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
+        }
+        if (total < redAt && !freeLow) {
+            purgeTransientImages(false);
+            tightenCache(8);
+            log('warning', '[内存管家] 黄档：' + usage + '，已清理非常驻贴图并收紧缓存上限');
+            return {tier: 'yellow', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
+        }
+        purgeTransientImages(true);
+        const releasedAudio = releaseIdleAudioBuffers();
+        tightenCache(4);
+        let after = null;
+        try { after = window.__emuMemoryDiag(); } catch (_) {}
+        const afterTotal = after ? (after.pixelMiB || 0) + audioMiB() : null;
+        if (afterTotal !== null && afterTotal >= redAt) {
+            // 钉住了（场景/插件强引用），10 秒内不再强清，只记日志写明大头。
+            governorBackoffUntil = now + 10000;
+            const pinned = (after.topFolders || []).slice(0, 3)
+                .map(f => f.folder + ' ~' + f.pixelMiB + 'MB').join('、');
+            log('warning', '[内存管家] 红档：清理后代理占用仍 ~' + Math.round(afterTotal) + 'MB，10 秒内不再强清；钉住的大头：' + (pinned || '未知'));
+        } else {
+            log('warning', '[内存管家] 红档：' + usage + '，已紧急清理并放掉 ' + releasedAudio + ' 个闲置音频 buffer');
+        }
+        return {tier: 'red', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
+    }
+    window.__emuMemoryGovernor = (force = false) => memoryGovernor(force);
+
     function installMemoryOptimizer() {
         // Engine classes and plugin replacements arrive at different times.
         // Each wrap is idempotent; retry missing hooks instead of marking the
@@ -1166,6 +1277,7 @@
     function runMonitor() {
         if (monitorStopped || hostPaused || document.hidden) return;
         install();
+        memoryGovernor();
         const manager = window.SceneManager;
         const scene = manager?._scene;
         const started = manager && (manager._sceneStarted === true ||

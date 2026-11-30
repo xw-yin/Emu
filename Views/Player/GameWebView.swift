@@ -215,6 +215,7 @@ struct GameWebView: UIViewRepresentable {
         var runtime = ""
         private var navigationGeneration = 0
         private var lastPaused: Bool?
+        private var freeMemoryTimer: Timer?
 
         func syncPlayback(force: Bool = false) {
             guard isActive, !parent.processTerminated, let webView = webView else { return }
@@ -248,9 +249,14 @@ struct GameWebView: UIViewRepresentable {
                 name: UIApplication.didReceiveMemoryWarningNotification,
                 object: nil
             )
+            // 每 5 秒把整机可用内存喂给页面，供 JS 内存管家分档参考。
+            freeMemoryTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+                self?.reportFreeMemory()
+            }
         }
         
         deinit {
+            freeMemoryTimer?.invalidate()
             NotificationCenter.default.removeObserver(self)
         }
         
@@ -262,6 +268,18 @@ struct GameWebView: UIViewRepresentable {
                     GameLogManager.shared.log("内存清理请求未完成：\(error.localizedDescription)", level: .warning)
                 }
             }
+        }
+
+        /// 把整机可用内存（MB）写进页面，供 JS 内存管家分档参考。
+        /// 注意：os_proc_available_memory 是 App 进程在触碰 Jetsam 线前的剩余配额，
+        /// 不是 WebContent 进程的真实占用，只能作压力信号，不能当真值用。
+        /// 这里直接用静态 provider，不走 logDiagnostics，避免每 5 秒刷一条日志。
+        private func reportFreeMemory() {
+            guard isActive, let webView = webView else { return }
+            let bytes = MemoryDiagnostics.defaultAvailableMemoryProvider()
+            guard bytes > 0 else { return }
+            let mb = Int(Double(bytes) / (1024 * 1024))
+            webView.evaluateJavaScript("window.__emuFreeMemoryMB = \(mb);", completionHandler: nil)
         }
         
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
