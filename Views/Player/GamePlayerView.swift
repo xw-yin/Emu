@@ -125,11 +125,7 @@ struct GamePlayerView: View {
             return
         }
         
-        let saveDirectory: URL? = game.isExternalStorage
-            ? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("GameSaves", isDirectory: true)
-                .appendingPathComponent(game.id.uuidString, isDirectory: true)
-            : nil
+        let saveDirectory = game.isExternalStorage ? GameLibraryManager.privateSaveDirectory(for: game) : nil
         LocalGameServer.shared.start(serving: rootURL, saveDirectory: saveDirectory) { result in
             guard !didCleanup else { return }
             if case .failure(let error) = result {

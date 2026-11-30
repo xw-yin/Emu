@@ -146,6 +146,141 @@ final class GameLibraryManager: ObservableObject {
         activeSecurityScopedURL?.stopAccessingSecurityScopedResource()
         activeSecurityScopedURL = nil
     }
+
+    static func privateSaveDirectory(for game: Game) -> URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("GameSaves", isDirectory: true)
+            .appendingPathComponent(game.id.uuidString, isDirectory: true)
+    }
+
+    enum MVSaveSource {
+        case game(Game)
+        case folder(URL)
+    }
+
+    struct MVSaveImport {
+        var copied = 0
+        var skipped = 0
+        var failed: [String] = []
+    }
+
+    func importMVProgress(from source: MVSaveSource, into destination: Game) throws -> MVSaveImport {
+        guard destination.engineType == .rpgMakerMV else { throw CocoaError(.featureUnsupported) }
+        let fm = FileManager.default
+        if case .game(let oldGame) = source {
+            guard oldGame.engineType == .rpgMakerMV, oldGame.id != destination.id else {
+                throw CocoaError(.featureUnsupported)
+            }
+        }
+
+        func withRoot<T>(of game: Game, _ action: (URL) throws -> T) throws -> T {
+            if !game.isExternalStorage {
+                let folder = gamesDirectoryURL.appendingPathComponent(game.rootDirectoryName)
+                guard let root = findGameRoot(within: folder) else { throw CocoaError(.fileNoSuchFile) }
+                return try action(root)
+            }
+            guard let bookmark = game.securityBookmarkData else { throw CocoaError(.fileReadNoPermission) }
+            var stale = false
+            let folder = try URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale)
+            guard folder.startAccessingSecurityScopedResource() else { throw CocoaError(.fileReadNoPermission) }
+            defer { folder.stopAccessingSecurityScopedResource() }
+            guard let root = findGameRoot(within: folder) else { throw CocoaError(.fileNoSuchFile) }
+            return try action(root)
+        }
+
+        func copy(into directory: URL, alsoOccupiedIn original: URL? = nil) throws -> MVSaveImport {
+            switch source {
+            case .game(let game):
+                let privateDirectory = Self.privateSaveDirectory(for: game)
+                if game.isExternalStorage, fm.fileExists(atPath: privateDirectory.path) {
+                    return try Self.copyMVSlots(from: privateDirectory, to: directory, alsoOccupiedIn: original)
+                }
+                return try withRoot(of: game) { root in
+                    try Self.copyMVSlots(from: Self.saveFolder(under: root), to: directory, alsoOccupiedIn: original)
+                }
+            case .folder(let folder):
+                let scoped = folder.startAccessingSecurityScopedResource()
+                defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
+                // Accept a save folder, a www folder, or the parent of www.
+                for candidate in [folder, Self.saveFolder(under: folder),
+                                  Self.saveFolder(under: folder.appendingPathComponent("www"))] {
+                    if let result = try? candidate.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                       result.isDirectory == true, result.isSymbolicLink != true {
+                        let imported = try Self.copyMVSlots(from: candidate, to: directory, alsoOccupiedIn: original)
+                        if imported.copied + imported.skipped + imported.failed.count > 0 { return imported }
+                    }
+                }
+                return MVSaveImport()
+            }
+        }
+
+        if destination.isExternalStorage {
+            let directory = Self.privateSaveDirectory(for: destination)
+            if fm.fileExists(atPath: directory.appendingPathComponent(".imported").path) {
+                return try copy(into: directory)
+            }
+            // Before first launch, respect slots that will be imported from the
+            // destination game's own folder by LocalGameServer.
+            return try withRoot(of: destination) { root in
+                try copy(into: directory, alsoOccupiedIn: Self.saveFolder(under: root))
+            }
+        }
+        return try withRoot(of: destination) { root in
+            try copy(into: Self.saveFolder(under: root))
+        }
+    }
+
+    private static func saveFolder(under root: URL) -> URL {
+        let entries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        return entries?.first { $0.lastPathComponent.lowercased() == "save" } ??
+            root.appendingPathComponent("save", isDirectory: true)
+    }
+
+    static func copyMVSlots(from source: URL, to destination: URL, alsoOccupiedIn original: URL? = nil) throws -> MVSaveImport {
+        let fm = FileManager.default
+        func names(at folder: URL) throws -> Set<String> {
+            if (try? fm.destinationOfSymbolicLink(atPath: folder.path)) != nil {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            guard fm.fileExists(atPath: folder.path) else { return [] }
+            return Set(try fm.contentsOfDirectory(atPath: folder.path).map { $0.lowercased() })
+        }
+        var occupied = try names(at: destination)
+        if let original { try occupied.formUnion(names(at: original)) }
+        var result = MVSaveImport()
+        guard fm.fileExists(atPath: source.path) else { return result }
+        if (try? fm.destinationOfSymbolicLink(atPath: source.path)) != nil {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        let files = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: Array(keys))
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for file in files {
+            let name = file.lastPathComponent.lowercased()
+            guard name.range(of: #"^file[1-9][0-9]*\.rpgsave$"#, options: .regularExpression) != nil else { continue }
+            if occupied.contains(name) { result.skipped += 1; continue }
+            do {
+                let properties = try file.resourceValues(forKeys: keys)
+                guard properties.isRegularFile == true, properties.isSymbolicLink != true,
+                      (properties.fileSize ?? 0) > 0 else { throw CocoaError(.fileReadCorruptFile) }
+                try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+                let target = destination.appendingPathComponent(name)
+                var coordinationError: NSError?
+                var copyError: Error?
+                NSFileCoordinator().coordinate(readingItemAt: file, options: [], error: &coordinationError) { readable in
+                    do { try fm.copyItem(at: readable, to: target) }
+                    catch { copyError = error }
+                }
+                if let coordinationError { throw coordinationError }
+                if let copyError { throw copyError }
+                occupied.insert(name)
+                result.copied += 1
+            } catch {
+                result.failed.append("\(name)（\(error.localizedDescription)）")
+            }
+        }
+        return result
+    }
     
     // MARK: - 私有辅助
     private func isCurrentRefresh(_ generation: Int) -> Bool {

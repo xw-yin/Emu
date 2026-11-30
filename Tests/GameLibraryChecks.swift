@@ -64,6 +64,37 @@ struct GameLibraryChecks {
         precondition(library.games == [survivor], "Stale refresh cannot resurrect a removed game")
         precondition(FileManager.default.fileExists(atPath: root.appendingPathComponent("A/index.html").path))
         withExtendedLifetime(observer) {}
+
+        // Exercise the upgrade path with two external entries. Neither old game
+        // directory needs to be available once its private saves exist.
+        let old = Game(title: "Old", rootDirectoryName: "Old", engineType: .rpgMakerMV, isExternalStorage: true)
+        let new = Game(title: "New", rootDirectoryName: "New", engineType: .rpgMakerMV, isExternalStorage: true)
+        let oldSaves = GameLibraryManager.privateSaveDirectory(for: old)
+        let newSaves = GameLibraryManager.privateSaveDirectory(for: new)
+        defer {
+            try? FileManager.default.removeItem(at: oldSaves)
+            try? FileManager.default.removeItem(at: newSaves)
+        }
+        for directory in [oldSaves, newSaves] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Data("1".utf8).write(to: directory.appendingPathComponent(".imported"))
+        }
+        let oldSlot = Data("old slot".utf8)
+        let newSlot = Data("new slot".utf8)
+        try oldSlot.write(to: oldSaves.appendingPathComponent("FILE1.RPGSAVE"))
+        try oldSlot.write(to: oldSaves.appendingPathComponent("file5.rpgsave"))
+        try oldSlot.write(to: oldSaves.appendingPathComponent("drill_global.rpgsave"))
+        try newSlot.write(to: newSaves.appendingPathComponent("file1.rpgsave"))
+        let imported = try library.importMVProgress(from: .game(old), into: new)
+        precondition(imported.copied == 1 && imported.skipped == 1 && imported.failed.isEmpty)
+        let original = try Data(contentsOf: oldSaves.appendingPathComponent("file5.rpgsave"))
+        let copied = try Data(contentsOf: newSaves.appendingPathComponent("file5.rpgsave"))
+        let untouched = try Data(contentsOf: newSaves.appendingPathComponent("file1.rpgsave"))
+        precondition(original == oldSlot && copied == oldSlot && untouched == newSlot)
+        precondition(!FileManager.default.fileExists(atPath: newSaves.appendingPathComponent("drill_global.rpgsave").path))
+        try oldSlot.write(to: oldSaves.appendingPathComponent("file6.rpgsave"))
+        let retry = try library.importMVProgress(from: .folder(oldSaves), into: new)
+        precondition(retry.copied == 1 && retry.skipped == 2 && retry.failed.isEmpty)
         print("PASS: stable library IDs, unchanged refreshes and removal race")
     }
 }

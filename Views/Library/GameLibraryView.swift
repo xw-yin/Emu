@@ -14,6 +14,9 @@ struct GameLibraryView: View {
     @State private var showImportError: Bool = false
     @State private var gamePendingRemoval: Game? = nil
     @State private var showRemoveDialog: Bool = false
+    @State private var saveImportTarget: Game?
+    @State private var showSaveSources = false
+    @State private var isCopyingSaves = false
     
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -52,8 +55,8 @@ struct GameLibraryView: View {
                             LazyVGrid(columns: columns, spacing: 18) {
                                 ForEach(libraryManager.games) { game in
                                     GameCardView(game: game) {
-                                        if let active = selectedGame,
-                                           active.rootDirectoryName != game.rootDirectoryName || active.isExternalStorage != game.isExternalStorage {
+                                        guard !isCopyingSaves else { return }
+                                        if let active = selectedGame, active.id != game.id {
                                             pendingGame = game
                                             confirmSwitch = true
                                         } else {
@@ -61,15 +64,7 @@ struct GameLibraryView: View {
                                             gameVisible = true
                                         }
                                     }
-                                    .contextMenu {
-                                        Button(role: .destructive) {
-                                            HapticManager.shared.buttonPress()
-                                            gamePendingRemoval = game
-                                            showRemoveDialog = true
-                                        } label: {
-                                            Label("从游戏库移除", systemImage: "trash")
-                                        }
-                                    }
+                                    .contextMenu { gameMenu(for: game) }
                                 }
                             }
                             
@@ -122,7 +117,7 @@ struct GameLibraryView: View {
                             
                             Button(action: {
                                 HapticManager.shared.actionBurst()
-                                isImporting = true
+                                openGameImporter()
                             }) {
                                 HStack(spacing: 4) {
                                     Image(systemName: "folder.badge.plus")
@@ -144,6 +139,7 @@ struct GameLibraryView: View {
                 }
             }
         }
+        .disabled(isCopyingSaves)
         .fileImporter(
             isPresented: $isImporting,
             allowedContentTypes: [.folder, .zip],
@@ -192,6 +188,17 @@ struct GameLibraryView: View {
             Button("取消", role: .cancel) {}
         } message: { game in
             Text("将「\(game.title)」从游戏库中移除，仅删除库内条目，不会删除任何游戏文件。")
+        }
+        .confirmationDialog("导入旧存档", isPresented: $showSaveSources, presenting: saveImportTarget) { target in
+            Button("选择旧版存档文件夹") { isImporting = true }
+            ForEach(libraryManager.games.filter { $0.id != target.id && $0.engineType == .rpgMakerMV }) { source in
+                Button("从「\(source.rootDirectoryName)」复制") {
+                    copySaves(from: .game(source), to: target)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { target in
+            Text("复制到「\(target.rootDirectoryName)」。请选择同一款游戏的旧版本。已占用的槽位会跳过。")
         }
     }
     
@@ -278,7 +285,7 @@ struct GameLibraryView: View {
             
             Button(action: {
                 HapticManager.shared.actionBurst()
-                isImporting = true
+                openGameImporter()
             }) {
                 HStack(spacing: 8) {
                     Image(systemName: "folder.badge.gearshape")
@@ -306,10 +313,71 @@ struct GameLibraryView: View {
     }
     
     // MARK: - 导入处理
+    @ViewBuilder
+    private func gameMenu(for game: Game) -> some View {
+        if game.engineType == .rpgMakerMV {
+            Button {
+                guard selectedGame == nil else {
+                    importErrorMessage = "请先用游戏工具栏的关闭按钮结束当前游戏，再导入存档。"
+                    showImportError = true
+                    return
+                }
+                saveImportTarget = game
+                showSaveSources = true
+            } label: {
+                Label("导入旧存档", systemImage: "square.and.arrow.down")
+            }
+        }
+        Button(role: .destructive) {
+            HapticManager.shared.buttonPress()
+            gamePendingRemoval = game
+            showRemoveDialog = true
+        } label: {
+            Label("从游戏库移除", systemImage: "trash")
+        }
+    }
+
+    private func openGameImporter() {
+        saveImportTarget = nil
+        isImporting = true
+    }
+
+    private func copySaves(from source: GameLibraryManager.MVSaveSource, to target: Game) {
+        guard selectedGame == nil, !isCopyingSaves else { return }
+        isCopyingSaves = true
+        let manager = libraryManager
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Result { try manager.importMVProgress(from: source, into: target) }
+            DispatchQueue.main.async {
+                isCopyingSaves = false
+                switch result {
+                case .success(let imported):
+                    if imported.copied + imported.skipped + imported.failed.count == 0 {
+                        importErrorMessage = "没有找到 RPG Maker MV 进度文件。请选择含 file1.rpgsave 等文件的旧版 save 目录。"
+                    } else {
+                        var message = "已复制 \(imported.copied) 个存档，跳过 \(imported.skipped) 个同名槽位。"
+                        if imported.copied > 0 { message += " 打开目标游戏后选择「继续游戏」。" }
+                        if !imported.failed.isEmpty { message += "\n复制失败：" + imported.failed.joined(separator: "\n") }
+                        importErrorMessage = message
+                    }
+                case .failure(let error):
+                    importErrorMessage = "导入存档失败：\(error.localizedDescription)"
+                }
+                showImportError = true
+            }
+        }
+    }
+
     private func handleImport(result: Result<[URL], Error>) {
+        let target = saveImportTarget
+        saveImportTarget = nil
         do {
             let urls = try result.get()
             guard let selectedURL = urls.first else { return }
+            if let target {
+                copySaves(from: .folder(selectedURL), to: target)
+                return
+            }
             
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: selectedURL.path, isDirectory: &isDir), isDir.boolValue {
