@@ -879,6 +879,8 @@
     }
 
     function memoryGovernor(force = false) {
+        // 总开关：控制台跑 window.__emuGovernorEnabled = false 可随时停用（A/B 对照用）。
+        if (window.__emuGovernorEnabled === false) return null;
         if (!window.SceneManager || document.hidden || hostPaused) return null;
         const now = Date.now();
         if (!force && now - governorLastRun < 2000) return null;
@@ -907,28 +909,39 @@
         const usage = '代理占用 ~' + Math.round(total) + 'MB（图片 ~' + Math.round(imageMiB) + 'MB，音频 ~' + Math.round(audio) + 'MB' +
             (freeMiB !== null ? '，整机可用 ' + Math.round(freeMiB) + 'MB' : '') + '）';
         if (total < yellowAt && !freeLow) {
+            // 回到绿档就把缓存上限恢复到权限档位：收紧是临时的，不能让 4MB/8MB 钉死一整局，
+            // 否则游戏会反复重新解码同一批贴图，反而更吃内存。
+            try {
+                const capMB = window.__emuIncreasedMemoryLimit ? 32 : 12;
+                if (window.ImageCache && typeof window.ImageCache.limit === 'number' &&
+                    window.ImageCache.limit < capMB * 1000 * 1000) {
+                    window.ImageCache.limit = capMB * 1000 * 1000;
+                }
+            } catch (_) {}
             return {tier: 'green', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
         }
         if (total < redAt && !freeLow) {
-            purgeTransientImages(false);
+            // 注意：这里不再调 purgeTransientImages——它按路径清贴图，分不清当前地图正在用的
+            // tileset/parallax，游戏中途清掉会立刻重新解码，反而更吃内存、更卡。
+            // 只收紧上限，让 MV 自带的 LRU（_truncateCache）慢慢淘汰最久没用的那批。
             tightenCache(8);
-            log('warning', '[内存管家] 黄档：' + usage + '，已清理非常驻贴图并收紧缓存上限');
+            log('warning', '[内存管家] 黄档：' + usage + '，已收紧缓存上限');
             return {tier: 'yellow', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
         }
-        purgeTransientImages(true);
+        // 同黄档：不中途清贴图。只放闲置音频 + 收紧上限（LRU 淘汰）。
         const releasedAudio = releaseIdleAudioBuffers();
         tightenCache(4);
         let after = null;
         try { after = window.__emuMemoryDiag(); } catch (_) {}
         const afterTotal = after ? (after.pixelMiB || 0) + audioMiB() : null;
         if (afterTotal !== null && afterTotal >= redAt) {
-            // 钉住了（场景/插件强引用），10 秒内不再强清，只记日志写明大头。
+            // 钉住了（场景/插件强引用），10 秒内不再动作，只记日志写明大头。
             governorBackoffUntil = now + 10000;
             const pinned = (after.topFolders || []).slice(0, 3)
                 .map(f => f.folder + ' ~' + f.pixelMiB + 'MB').join('、');
-            log('warning', '[内存管家] 红档：清理后代理占用仍 ~' + Math.round(afterTotal) + 'MB，10 秒内不再强清；钉住的大头：' + (pinned || '未知'));
+            log('warning', '[内存管家] 红档：清理后代理占用仍 ~' + Math.round(afterTotal) + 'MB，10 秒内不再动作；钉住的大头：' + (pinned || '未知'));
         } else {
-            log('warning', '[内存管家] 红档：' + usage + '，已紧急清理并放掉 ' + releasedAudio + ' 个闲置音频 buffer');
+            log('warning', '[内存管家] 红档：' + usage + '，已放掉 ' + releasedAudio + ' 个闲置音频 buffer 并收紧缓存上限');
         }
         return {tier: 'red', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
     }
