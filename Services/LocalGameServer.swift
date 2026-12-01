@@ -684,10 +684,19 @@ final class LocalGameServer: ObservableObject {
         // validator instead of serving fresh cached files from the previous game.
         let isSave = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             .lowercased().hasPrefix("save/")
+        let fileExt = targetFileURL.pathExtension.lowercased()
+        // 本地回环读盘耗时 <1ms；禁止 WebKit MemoryCache/NetworkCache 二次缓存大体积图片、音频和视频，
+        // 避免原始文件字节与解码后的位图/PCM 同时滞留在 WebKit 进程内存中。
+        let isHeavyMedia = [
+            "png", "jpg", "jpeg", "gif", "webp", "rpgmvp", "png_",
+            "ogg", "m4a", "mp3", "wav", "rpgmvo", "rpgmvm", "ogg_", "m4a_",
+            "mp4", "webm"
+        ].contains(fileExt)
+        let bypassHTTPCache = isSave || isHeavyMedia
         let etag = "W/\"\(session.uuidString)-\(resource.size)-\(resource.modified)\""
-        let cacheHeaders = isSave ? ["Cache-Control": "no-store"] :
+        let cacheHeaders = bypassHTTPCache ? ["Cache-Control": "no-store"] :
             ["Cache-Control": "private, no-cache", "ETag": etag]
-        if !isSave, requestHeaders["if-none-match"] == etag {
+        if !bypassHTTPCache, requestHeaders["if-none-match"] == etag {
             sendResponse(connection: connection, statusCode: 304, headers: cacheHeaders, body: Data())
             return
         }

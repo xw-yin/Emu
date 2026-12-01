@@ -481,17 +481,46 @@
             pendingWrites: queues.size, paused: hostPaused
         };
     };
-    function releasePrivateBitmap(bitmap) {
-        if (!bitmap?.__emuPrivate) return;
+    function trimReuseImagePool(max = 8) {
+        const pool = window.Bitmap?._reuseImages;
+        if (!Array.isArray(pool) || pool.length <= max) return;
+        while (pool.length > max) {
+            const img = pool.pop();
+            if (img) {
+                try {
+                    if (img.src && img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
+                    img.src = '';
+                } catch (_) {}
+            }
+        }
+    }
+    // 仅用于 100% 确认已独占/已从父容器替换下来的 Bitmap（绝不用于 ImageManager 共享缓存），
+    // 同时释放 GPU 纹理、2D Canvas IOSurface 和 CPU 解码图像。
+    function disposeOwnedBitmap(bitmap) {
+        if (!bitmap) return;
         try { (bitmap.__baseTexture || bitmap._baseTexture)?.dispose?.(); } catch (_) {}
         try {
-            if (bitmap._image && bitmap.isReady?.() && typeof bitmap._clearImgInstance === 'function') {
-                bitmap._clearImgInstance();
-                if (Array.isArray(window.Bitmap?._reuseImages) && window.Bitmap._reuseImages.length > 16) {
-                    window.Bitmap._reuseImages.length = 16;
-                }
+            const canvas = bitmap.__canvas;
+            if (canvas && typeof canvas === 'object') {
+                canvas.width = 1;
+                canvas.height = 1;
             }
         } catch (_) {}
+        try {
+            if (bitmap._image) {
+                if (bitmap.isReady?.() && typeof bitmap._clearImgInstance === 'function') {
+                    bitmap._clearImgInstance();
+                } else if (bitmap._image.src) {
+                    if (bitmap._image.src.startsWith('blob:')) URL.revokeObjectURL(bitmap._image.src);
+                    bitmap._image.src = '';
+                }
+                trimReuseImagePool(8);
+            }
+        } catch (_) {}
+    }
+    function releasePrivateBitmap(bitmap) {
+        if (!bitmap?.__emuPrivate) return;
+        disposeOwnedBitmap(bitmap);
     }
     window.__emuTitleFrame = (data, index) => {
         let frames = titleFrames.get(data);
@@ -735,9 +764,22 @@
         for (const [key, bitmap] of Object.entries(window.ImageManager?._cache || {})) {
             if (typeof bitmap?.isReady === 'function') add(key, bitmap, false);
         }
+        let canvasCount = 0, canvasPixels = 0;
+        try {
+            if (typeof document?.querySelectorAll === 'function') {
+                const canvases = document.querySelectorAll('canvas');
+                canvasCount = canvases.length;
+                for (const c of canvases) canvasPixels += (c.width || 0) * (c.height || 0) * 4;
+            }
+        } catch (_) {}
+        const managedTextures = window.Graphics?._renderer?.textureGC?._managedTextures?.length ?? null;
         return {scene: window.SceneManager?._scene?.constructor?.name || '未知',
             cachedImages: count, pending, reserved, pixelMiB: Math.round(pixels / 1048576),
-            scope: '仅图片缓存；不含插件私有引用、GPU副本和音频，不代表进程总内存',
+            audioMiB: Math.round(audioMiB()),
+            managedTextures,
+            canvasCount,
+            canvasPixelMiB: Math.round(canvasPixels / 1048576),
+            scope: '仅图片缓存与代理估算；不含插件私有引用和GPU副本，不代表进程总内存',
             topFolders: [...groups.values()].sort((a, b) => b.bytes - a.bytes || b.count - a.count)
                 .slice(0, 8).map(g => ({folder: g.folder, count: g.count, pixelMiB: Math.round(g.bytes / 1048576)}))};
     };
@@ -805,7 +847,8 @@
             }
         }
 
-        // 3. 触发 PIXI 纹理垃圾收集 (Texture GC)
+        // 3. 收紧 MV 静态 Image 复用池并触发 PIXI 纹理垃圾收集 (Texture GC)
+        trimReuseImagePool(urgent ? 0 : 8);
         const renderer = window.Graphics?._renderer;
         if (renderer?.textureGC && typeof renderer.textureGC.run === 'function') {
             try { renderer.textureGC.run(); } catch (_) {}
@@ -819,6 +862,8 @@
 
     window.__emuPurgeMemory = (urgent = false) => {
         log('warning', '[内存诊断] 清理前: ' + JSON.stringify(window.__emuMemoryDiag()));
+        releaseIdleAudioBuffers();
+        try { window.stbvorbis?.terminateIdle?.(); } catch (_) {}
         purgeTransientImages(urgent);
         log('info', '[内存诊断] 清理后: ' + JSON.stringify(window.__emuMemoryDiag()));
     };
@@ -864,16 +909,20 @@
             const am = window.AudioManager;
             if (!am) return 0;
             const release = (wa) => {
-                if (!wa || typeof wa.isPlaying !== 'function' || wa.isPlaying()) return;
-                if (wa._buffer) {
+                if (!wa || typeof wa.isPlaying !== 'function' || wa.isPlaying()) return false;
+                if (wa._buffer || wa._data) {
                     wa._buffer = null;
                     wa._data = null;
                     if (Array.isArray(wa._loadListeners)) wa._loadListeners.length = 0;
                     released++;
+                    return true;
                 }
+                return true;
             };
             for (const prop of ['_bgmBuffer', '_bgsBuffer', '_meBuffer']) release(am[prop]);
-            if (Array.isArray(am._seBuffers)) for (const wa of am._seBuffers) release(wa);
+            if (Array.isArray(am._seBuffers)) {
+                am._seBuffers = am._seBuffers.filter(wa => !release(wa));
+            }
         } catch (_) {}
         return released;
     }
@@ -892,45 +941,49 @@
         const imageMiB = diag.pixelMiB || 0;
         const audio = audioMiB();
         const total = imageMiB + audio;
-        // 有大内存权限时各档翻倍（与 ImageCache.limit 的 12MB/32MB 分档一致）。
-        const scale = window.__emuIncreasedMemoryLimit ? 2 : 1;
-        const yellowAt = 120 * scale;
-        const redAt = 200 * scale;
+        // 注意：com.apple.developer.kernel.increased-memory-limit 仅对主 App 进程生效，
+        // iOS WebKit WebContent 子进程仍有独立 Jetsam 上限，因此不可按主进程权限盲目翻倍阈值。
+        // ImageCache.limit 单位为像素数（每像素 RGBA 4 字节，含 GPU 副本约 8 字节）。
+        const defaultPixels = 12 * 1000 * 1000;
+        const yellowAt = 80;
+        const redAt = 140;
         const freeMiB = typeof window.__emuFreeMemoryMB === 'number' ? window.__emuFreeMemoryMB : null;
         const freeLow = freeMiB !== null && freeMiB < 300;
-        const tightenCache = (mb) => {
+        const tightenCache = (megaPixels) => {
             try {
                 if (window.ImageCache && typeof window.ImageCache.limit === 'number') {
-                    window.ImageCache.limit = Math.min(window.ImageCache.limit, mb * 1000 * 1000);
+                    window.ImageCache.limit = Math.min(window.ImageCache.limit, megaPixels * 1000 * 1000);
                 }
                 window.ImageManager?._imageCache?._truncateCache?.();
+                trimReuseImagePool(8);
             } catch (_) {}
         };
         const usage = '代理占用 ~' + Math.round(total) + 'MB（图片 ~' + Math.round(imageMiB) + 'MB，音频 ~' + Math.round(audio) + 'MB' +
-            (freeMiB !== null ? '，整机可用 ' + Math.round(freeMiB) + 'MB' : '') + '）';
+            (freeMiB !== null ? '，宿主可用 ' + Math.round(freeMiB) + 'MB' : '') + '）';
         if (total < yellowAt && !freeLow) {
-            // 回到绿档就把缓存上限恢复到权限档位：收紧是临时的，不能让 4MB/8MB 钉死一整局，
-            // 否则游戏会反复重新解码同一批贴图，反而更吃内存。
+            // 回到绿档就把缓存上限恢复到安全档位（12M 像素 ≈ 48MB CPU）：
+            // 收紧是临时的，不能让 4M/8M 像素钉死一整局导致反复重新解码。
             try {
-                const capMB = window.__emuIncreasedMemoryLimit ? 32 : 12;
                 if (window.ImageCache && typeof window.ImageCache.limit === 'number' &&
-                    window.ImageCache.limit < capMB * 1000 * 1000) {
-                    window.ImageCache.limit = capMB * 1000 * 1000;
+                    window.ImageCache.limit < defaultPixels) {
+                    window.ImageCache.limit = defaultPixels;
                 }
             } catch (_) {}
             return {tier: 'green', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
         }
         if (total < redAt && !freeLow) {
-            // 注意：这里不再调 purgeTransientImages——它按路径清贴图，分不清当前地图正在用的
-            // tileset/parallax，游戏中途清掉会立刻重新解码，反而更吃内存、更卡。
-            // 只收紧上限，让 MV 自带的 LRU（_truncateCache）慢慢淘汰最久没用的那批。
+            // 注意：这里不调 purgeTransientImages——避免中途清掉当前地图正在用的 tileset/parallax。
+            // 收紧像素上限至 8M 像素让 MV LRU 淘汰最久未用的资源，同时回收空闲 WASM 音频 Worker。
             tightenCache(8);
+            try { window.stbvorbis?.terminateIdle?.(); } catch (_) {}
             log('warning', '[内存管家] 黄档：' + usage + '，已收紧缓存上限');
             return {tier: 'yellow', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
         }
-        // 同黄档：不中途清贴图。只放闲置音频 + 收紧上限（LRU 淘汰）。
+        // 红档：释放闲置音频 + 回收空闲 WASM Worker + 收紧至 4M 像素 + 触发 PIXI Texture GC。
         const releasedAudio = releaseIdleAudioBuffers();
+        try { window.stbvorbis?.terminateIdle?.(); } catch (_) {}
         tightenCache(4);
+        try { window.Graphics?._renderer?.textureGC?.run?.(); } catch (_) {}
         let after = null;
         try { after = window.__emuMemoryDiag(); } catch (_) {}
         const afterTotal = after ? (after.pixelMiB || 0) + audioMiB() : null;
@@ -957,6 +1010,8 @@
         wrap(window.SceneManager, 'onSceneTerminate', original => function (...args) {
             const result = original.apply(this, args);
             purgeTransientImages(false);
+            releaseIdleAudioBuffers();
+            try { window.stbvorbis?.terminateIdle?.(); } catch (_) {}
             return result;
         });
 
@@ -964,15 +1019,17 @@
         wrap(window.Game_Player?.prototype, 'performTransfer', original => function (...args) {
             if (this.isTransferring() && this._newMapId !== window.$gameMap?.mapId()) {
                 purgeTransientImages(false);
+                releaseIdleAudioBuffers();
+                try { window.stbvorbis?.terminateIdle?.(); } catch (_) {}
             }
             return original.apply(this, args);
         });
 
         // Keep the engine's LRU and reservation rules. Never destroy a bitmap
         // merely because its cache entry was evicted: live sprites may own it.
+        // WebContent 有独立 Jetsam 上限，统一钳位在 12M 像素（~48MB CPU），不随宿主权限翻倍。
         if (window.ImageCache && typeof window.ImageCache.limit === 'number') {
-            const memoryLimit = window.__emuIncreasedMemoryLimit ? 32 * 1000 * 1000 : 12 * 1000 * 1000;
-            window.ImageCache.limit = Math.min(window.ImageCache.limit, memoryLimit);
+            window.ImageCache.limit = Math.min(window.ImageCache.limit, 12 * 1000 * 1000);
         }
         if (window.ImageCache?.prototype) {
             wrap(window.ImageCache.prototype, '_truncateCache', original => function (...args) {
@@ -986,6 +1043,7 @@
                         }
                     }
                 }
+                trimReuseImagePool(8);
                 return result;
             });
         }
@@ -999,13 +1057,16 @@
             try { window.ImageManager._requestQueue.clear(); } catch (_) {}
         }
 
-        // 3b. 收紧 PIXI 纹理回收周期 (默认 3600 帧=60 秒会在 _managedTextures 中强引用已淘汰的 CPU 源图与 GPU 纹理)
+        // 3b. 收紧 PIXI 纹理回收周期并限制 DPR 放大 (防止 3x 屏幕按 9 倍显存分配 Framebuffer)
         if (window.PIXI?.settings) {
             if (typeof window.PIXI.settings.GC_MAX_IDLE === 'number') {
                 window.PIXI.settings.GC_MAX_IDLE = Math.min(window.PIXI.settings.GC_MAX_IDLE, 600);
             }
             if (typeof window.PIXI.settings.GC_MAX_CHECK_COUNT === 'number') {
                 window.PIXI.settings.GC_MAX_CHECK_COUNT = Math.min(window.PIXI.settings.GC_MAX_CHECK_COUNT, 180);
+            }
+            if (typeof window.PIXI.settings.RESOLUTION === 'number' && window.PIXI.settings.RESOLUTION > 1) {
+                window.PIXI.settings.RESOLUTION = 1;
             }
         }
         const textureGC = window.Graphics?._renderer?.textureGC;
@@ -1039,14 +1100,32 @@
                 }
                 return result;
             });
+            // 4. 修复 Decrypter 异步解密后的 ObjectURL 泄露:
+            // decryptImg 内部是异步 XHR，在 onload 时才生成 blob: URL；
+            // 直接在 Bitmap._onLoad / _onError 中释放，确保同步/异步解密 100% 回收。
+            const revokeBitmapBlob = (bm) => {
+                const src = bm?._image?.src;
+                if (typeof src === 'string' && src.startsWith('blob:')) {
+                    try { URL.revokeObjectURL(src); } catch (_) {}
+                }
+            };
+            wrap(window.Bitmap.prototype, '_onLoad', original => function (...args) {
+                const result = original.apply(this, args);
+                revokeBitmapBlob(this);
+                return result;
+            });
+            wrap(window.Bitmap.prototype, '_onError', original => function (...args) {
+                revokeBitmapBlob(this);
+                return original.apply(this, args);
+            });
         }
 
-        // 3d. 窗口重绘或菜单背景截图替换旧 Bitmap 时，立即卸载旧 GPU 纹理并移出 _managedTextures
+        // 3d. 窗口重绘或菜单背景截图替换独占旧 Bitmap 时，同时释放 GPU 纹理与 2D Canvas IOSurface
         wrap(window.Window_Base?.prototype, 'createContents', original => function (...args) {
             const prev = this.contents;
             const result = original.apply(this, args);
             if (prev && prev !== this.contents) {
-                try { prev.__baseTexture?.dispose?.(); } catch (_) {}
+                disposeOwnedBitmap(prev);
             }
             return result;
         });
@@ -1054,27 +1133,10 @@
             const prev = this._backgroundBitmap;
             const result = original.apply(this, args);
             if (prev && prev !== this._backgroundBitmap) {
-                try { prev.__baseTexture?.dispose?.(); } catch (_) {}
+                disposeOwnedBitmap(prev);
             }
             return result;
         });
-
-        // 4. 修复 Decrypter 解密后的 ObjectURL 泄露
-        if (window.Decrypter && typeof window.Decrypter.decryptImg === 'function') {
-            wrap(window.Decrypter, 'decryptImg', original => function (url, bitmap) {
-                original.call(this, url, bitmap);
-                if (bitmap && bitmap._image) {
-                    const img = bitmap._image;
-                    const cleanupBlob = () => {
-                        if (img.src && img.src.startsWith('blob:')) {
-                            try { URL.revokeObjectURL(img.src); } catch (_) {}
-                        }
-                    };
-                    img.addEventListener('load', cleanupBlob, { once: true });
-                    img.addEventListener('error', cleanupBlob, { once: true });
-                }
-            });
-        }
 
         // 5. 监听 WebGL 丢失与恢复，防止渲染器崩溃
         const canvas = window.Graphics?._canvas || (typeof document?.querySelector === 'function' ? document.querySelector('canvas') : null);
@@ -1090,7 +1152,7 @@
             }, false);
         }
 
-        // 6. 释放已停止/切换的 BGM/BGS/ME 解码后 PCM AudioBuffer 引用 (单首可达 60~90MB)
+        // 6. 释放已停止/切换的 BGM/BGS/ME/SE 解码后 PCM AudioBuffer 引用 (单首可达 60~90MB)
         if (window.AudioManager) {
             for (const [method, prop] of [['stopBgm', '_bgmBuffer'], ['stopBgs', '_bgsBuffer'], ['stopMe', '_meBuffer']]) {
                 wrap(window.AudioManager, method, original => function (...args) {
@@ -1106,6 +1168,23 @@
                     return result;
                 });
             }
+            wrap(window.AudioManager, 'playSe', original => function (...args) {
+                // 清理已播完的旧 SE buffer，防止高频音效堆积数十 MB PCM
+                if (Array.isArray(this._seBuffers) && this._seBuffers.length > 8) {
+                    this._seBuffers = this._seBuffers.filter(wa => {
+                        if (wa && typeof wa.isPlaying === 'function' && !wa.isPlaying()) {
+                            try {
+                                wa._buffer = null;
+                                wa._data = null;
+                                if (Array.isArray(wa._loadListeners)) wa._loadListeners.length = 0;
+                            } catch (_) {}
+                            return false;
+                        }
+                        return true;
+                    });
+                }
+                return original.apply(this, args);
+            });
         }
     }
 

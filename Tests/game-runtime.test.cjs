@@ -150,6 +150,59 @@ test('memory purge evicts references without mutating readonly or shared Bitmap 
     assert.ok(env.logs.some(log => log.message.includes('实际释放由引擎回收')));
 });
 
+test('memory governor clamps WebContent limits, revokes async Decrypter blobs, and disposes owned canvases', () => {
+    const env = environment();
+    const revoked = [];
+    let workerTerminated = 0;
+    let disposedTextures = 0;
+    env.ctx.URL = {revokeObjectURL: url => revoked.push(url)};
+    env.ctx.stbvorbis = {terminateIdle: () => workerTerminated++};
+    env.ctx.__emuIncreasedMemoryLimit = true;
+    env.ctx.SceneManager = {};
+    env.ctx.ImageCache = {limit: 100000000};
+    env.ctx.PIXI = {settings: {GC_MAX_IDLE: 3600, GC_MAX_CHECK_COUNT: 600, RESOLUTION: 3}};
+    env.ctx.Bitmap = function () {};
+    env.ctx.Bitmap.prototype = {_onLoad() {}, _onError() {}};
+    env.ctx.Window_Base = function () {};
+    env.ctx.Window_Base.prototype = {createContents() { this.contents = {__canvas: {width: 512, height: 512}}; }};
+    env.ctx.AudioManager = {
+        _seBuffers: Array.from({length: 10}, (_, i) => ({
+            isPlaying: () => i === 9,
+            _buffer: {duration: 2, sampleRate: 44100, numberOfChannels: 2},
+            _data: new ArrayBuffer(16),
+            _loadListeners: [() => {}]
+        })),
+        playSe() {}
+    };
+    const bigBitmap = {width: 4096, height: 6144, isReady: () => true}; // 96 MiB
+    env.ctx.ImageManager = {_imageCache: {_items: {'img/pictures/cg.png': {bitmap: bigBitmap}}, _truncateCache() {}}};
+    env.ctx.__emuInstallRuntime();
+    // WebContent limit must not double with host increased-memory-limit.
+    assert.equal(env.ctx.ImageCache.limit, 12000000);
+    assert.equal(env.ctx.PIXI.settings.RESOLUTION, 1);
+    // Yellow tier triggers at 80 MiB (96 MiB image -> yellow, tightens to 8M pixels, terminates idle WASM worker).
+    const status = env.ctx.__emuMemoryGovernor(true);
+    assert.equal(status.tier, 'yellow');
+    assert.equal(env.ctx.ImageCache.limit, 8000000);
+    assert.equal(workerTerminated, 1);
+    // Async Decrypter blob URL is revoked on Bitmap._onLoad.
+    const decrypted = Object.create(env.ctx.Bitmap.prototype);
+    decrypted._image = {src: 'blob:http://127.0.0.1/encrypted-1'};
+    decrypted._onLoad();
+    assert.deepEqual(revoked, ['blob:http://127.0.0.1/encrypted-1']);
+    // Replaced Window_Base.contents collapses its owned canvas and disposes GPU texture.
+    const oldCanvas = {width: 800, height: 600};
+    const win = Object.create(env.ctx.Window_Base.prototype);
+    win.contents = {__canvas: oldCanvas, __baseTexture: {dispose: () => disposedTextures++}};
+    win.createContents();
+    assert.equal(disposedTextures, 1);
+    assert.equal(oldCanvas.width, 1);
+    assert.equal(oldCanvas.height, 1);
+    // AudioManager.playSe prunes finished SE buffers.
+    env.ctx.AudioManager.playSe({name: 'Cursor'});
+    assert.equal(env.ctx.AudioManager._seBuffers.length, 1);
+});
+
 test('legacy Drill EMS restores missing save fields and first-page locks without resetting existing state', () => {
     const env = environment();
     env.ctx.Game_Event = function () {};

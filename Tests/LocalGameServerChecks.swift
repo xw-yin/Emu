@@ -190,6 +190,15 @@ struct LocalGameServerChecks {
         try Data().write(to: root.appendingPathComponent("empty.bin"))
         let (emptyBody, emptyResponse) = try await request("/empty.bin")
         try require(emptyResponse.statusCode == 200 && emptyBody.isEmpty, "Empty files complete without hanging")
+        // Heavy media bypasses WebKit HTTP cache to prevent duplicate memory residency.
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: root.appendingPathComponent("sprite.png"))
+        let (_, pngResponse) = try await request("/sprite.png")
+        try require(pngResponse.value(forHTTPHeaderField: "Cache-Control") == "no-store" &&
+                    pngResponse.value(forHTTPHeaderField: "ETag") == nil, "PNG media must bypass HTTP cache")
+        try Data("OggS".utf8).write(to: root.appendingPathComponent("bgm.ogg"))
+        let (_, oggResponse) = try await request("/bgm.ogg")
+        try require(oggResponse.value(forHTTPHeaderField: "Cache-Control") == "no-store" &&
+                    oggResponse.value(forHTTPHeaderField: "ETag") == nil, "OGG media must bypass HTTP cache")
         // Startup bootstrap remains bounded when many small save slots exist.
         for i in 100..<106 { try Data(repeating: 65, count: 256 * 1024).write(to: root.appendingPathComponent("save/file\(i).rpgsave")) }
         try Data(repeating: 66, count: 256 * 1024 + 1).write(to: root.appendingPathComponent("save/plugin_large.rpgsave"))

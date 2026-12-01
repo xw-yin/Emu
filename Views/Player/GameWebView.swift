@@ -111,12 +111,17 @@ struct GameWebView: UIViewRepresentable {
                                 // 副本只是解码瞬间的 2x 峰值、transfer 后即释放，非 jetsam 主因，不省这笔。
                                 const copy = buffer.slice(0);
                                 Promise.resolve(window.stbvorbis.decode(copy)).then(result => {
-                                    if (settled) return;
+                                    if (settled) {
+                                        if (result && Array.isArray(result.data)) result.data.length = 0;
+                                        return;
+                                    }
                                     const audioBuf = self.createBuffer(result.data.length, result.data[0].length, result.sampleRate);
                                     for (let i = 0; i < result.data.length; i++) {
                                         if (audioBuf.copyToChannel) audioBuf.copyToChannel(result.data[i], i);
                                         else audioBuf.getChannelData(i).set(result.data[i]);
+                                        result.data[i] = null;
                                     }
+                                    result.data.length = 0;
                                     complete(audioBuf);
                                 }).catch(fallbackSilent);
                             } catch (err) { fallbackSilent(err); }
@@ -196,6 +201,7 @@ struct GameWebView: UIViewRepresentable {
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         coordinator.isActive = false
         coordinator.hideWorkItem?.cancel()
+        coordinator.invalidateTimers()
         NotificationCenter.default.removeObserver(coordinator)
         uiView.stopLoading()
         uiView.navigationDelegate = nil
@@ -256,14 +262,20 @@ struct GameWebView: UIViewRepresentable {
         }
         
         deinit {
-            freeMemoryTimer?.invalidate()
+            invalidateTimers()
             NotificationCenter.default.removeObserver(self)
+        }
+
+        func invalidateTimers() {
+            freeMemoryTimer?.invalidate()
+            freeMemoryTimer = nil
         }
         
         @objc private func handleMemoryWarning() {
             guard isActive else { return }
+            URLCache.shared.removeAllCachedResponses()
             GameLogManager.shared.log("收到系统内存警告，正在请求缓存清理及占用诊断", level: .warning)
-            webView?.evaluateJavaScript("window.__emuPurgeMemory?.(true)") { _, error in
+            webView?.evaluateJavaScript("window.stbvorbis?.terminateIdle?.(); window.__emuPurgeMemory?.(true)") { _, error in
                 if let error = error {
                     GameLogManager.shared.log("内存清理请求未完成：\(error.localizedDescription)", level: .warning)
                 }
