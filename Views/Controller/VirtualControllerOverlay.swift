@@ -17,14 +17,44 @@ struct VirtualControllerOverlay: View {
     @Environment(\.scenePhase) private var scenePhase
     @Binding var keepScreenAwake: Bool
     @State private var profile: GameKeyProfile = .actionRPG
-    @State private var controllerOpacity: Double = 0.85
+    @AppStorage("controllerOpacity") private var controllerOpacity: Double = 0.78
+    @AppStorage("controllerScale") private var controllerScale: Double = 1.0
+    @AppStorage("controller8WayDpad") private var enable8WayDpad: Bool = false
+    @AppStorage("controllerMinimalStyle") private var minimalStyle: Bool = false
+    @AppStorage("controllerAutoDim") private var autoDimEnabled: Bool = true
+    @State private var isAutoDimmed: Bool = false
+    @State private var idleDimWorkItem: DispatchWorkItem?
+    @State private var keyResetSignal: Int = 0
     @State private var showKeymapSheet: Bool = false
     @State private var isLayoutEditMode: Bool = false
     @State private var isFastForwardActive: Bool = false
     @AppStorage("isVirtualControllerHidden") private var isControllerHidden: Bool = false
+
+    private var effectiveOpacity: Double {
+        if isControllerHidden { return 0 }
+        if isLayoutEditMode || !autoDimEnabled || !isAutoDimmed {
+            return controllerOpacity
+        }
+        return max(0.18, controllerOpacity * 0.42)
+    }
     
     var body: some View {
         GeometryReader { proxy in
+            let isPortrait = proxy.size.height > proxy.size.width
+            let safeLeading = max(12, proxy.safeAreaInsets.leading)
+            let safeTrailing = max(12, proxy.safeAreaInsets.trailing)
+            let safeBottom = max(12, proxy.safeAreaInsets.bottom)
+            let dpadDiameter = 160 * CGFloat(controllerScale)
+            let dpadHalf = dpadDiameter / 2
+            let dpadX = min(
+                max(safeLeading + dpadHalf, profile.dpadX(isPortrait: isPortrait) + dpadHalf),
+                max(safeLeading + dpadHalf, proxy.size.width - safeTrailing - dpadHalf)
+            )
+            let dpadY = min(
+                max(140, proxy.size.height - safeBottom - profile.dpadY(isPortrait: isPortrait) - dpadHalf),
+                max(140, proxy.size.height - safeBottom - dpadHalf)
+            )
+
             ZStack {
                 // 顶部：悬浮动态岛控制条 (Dynamic Glass Island)
                 VStack {
@@ -87,7 +117,7 @@ struct VirtualControllerOverlay: View {
                         HStack(spacing: 8) {
                             Image(systemName: "hand.draw.fill")
                                 .foregroundStyle(.yellow)
-                            Text("自由摆放模式：手指按住按键即可拖拽到任意位置")
+                            Text("自由摆放（\(isPortrait ? "竖屏" : "横屏")独立保存）：拖拽按键调整位置")
                                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                                 .foregroundStyle(.white)
                             
@@ -118,7 +148,12 @@ struct VirtualControllerOverlay: View {
                     Spacer()
                 }
                 
-                GlassDpadView { direction, isDown in
+                GlassDpadView(
+                    enable8Way: enable8WayDpad,
+                    scale: CGFloat(controllerScale),
+                    minimalStyle: minimalStyle,
+                    onInteraction: bumpActivity
+                ) { direction, isDown in
                     guard !isLayoutEditMode, let dir = direction else { return }
                     sendKeyEvent(key: dir.rawValue, code: dir.rawValue, isDown: isDown)
                 }
@@ -129,28 +164,30 @@ struct VirtualControllerOverlay: View {
                             .contentShape(Circle())
                             .gesture(DragGesture().onChanged { value in
                                 if dpadDragStart == nil {
-                                    dpadDragStart = CGPoint(x: profile.dpadRelativeX, y: profile.dpadRelativeY)
+                                    dpadDragStart = CGPoint(x: profile.dpadX(isPortrait: isPortrait), y: profile.dpadY(isPortrait: isPortrait))
                                 }
                                 guard let start = dpadDragStart else { return }
-                                profile.dpadRelativeX = min(max(0, start.x + value.translation.width), max(0, proxy.size.width - 160))
-                                profile.dpadRelativeY = min(max(0, start.y - value.translation.height), max(0, proxy.size.height - 230))
+                                let newX = min(max(0, start.x + value.translation.width), max(0, proxy.size.width - dpadDiameter - safeTrailing))
+                                let newY = min(max(0, start.y - value.translation.height), max(0, proxy.size.height - dpadDiameter - 150))
+                                profile.setDpad(x: newX, y: newY, isPortrait: isPortrait)
                             }.onEnded { _ in
                                 dpadDragStart = nil
                                 KeyMappingManager.shared.saveProfile(profile, for: gameTitle)
                             })
                     }
                 }
-                .frame(width: 160, height: 160)
-                .position(x: min(max(80, profile.dpadRelativeX + 80), max(80, proxy.size.width - 80)),
-                          y: min(max(150, proxy.size.height - profile.dpadRelativeY - 80), max(150, proxy.size.height - 80)))
-                .opacity(isControllerHidden ? 0 : controllerOpacity)
+                .frame(width: dpadDiameter, height: dpadDiameter)
+                .position(x: dpadX, y: dpadY)
+                .opacity(effectiveOpacity)
+                .animation(.easeInOut(duration: 0.35), value: isAutoDimmed)
                 .allowsHitTesting(!isControllerHidden)
 
-                // 右下角：动态自定义动作按键群 (根据坐标定位)
+                // 右下角：动态自定义动作按键群 (横竖屏独立坐标 + 安全区避让)
                 ForEach($profile.actionButtons) { $btn in
-                    renderDraggableButton(btn: $btn, screenSize: proxy.size)
+                    renderDraggableButton(btn: $btn, screenSize: proxy.size, safeInsets: proxy.safeAreaInsets, isPortrait: isPortrait)
                 }
-                .opacity(isControllerHidden ? 0 : controllerOpacity)
+                .opacity(effectiveOpacity)
+                .animation(.easeInOut(duration: 0.35), value: isAutoDimmed)
                 .allowsHitTesting(!isControllerHidden)
             }
         }
@@ -162,11 +199,23 @@ struct VirtualControllerOverlay: View {
         }
         .onAppear {
             self.profile = KeyMappingManager.shared.loadProfile(for: gameTitle)
+            bumpActivity()
         }
-        .onDisappear { releaseKeys() }
+        .onDisappear {
+            idleDimWorkItem?.cancel()
+            releaseKeys()
+        }
         .onChange(of: scenePhase) { phase in if phase != .active { releaseKeys() } }
         .onChange(of: isControllerHidden) { _ in releaseKeys() }
-        .onChange(of: isLayoutEditMode) { _ in releaseKeys() }
+        .onChange(of: isLayoutEditMode) { editing in
+            releaseKeys()
+            if editing {
+                idleDimWorkItem?.cancel()
+                isAutoDimmed = false
+            } else {
+                bumpActivity()
+            }
+        }
         .sheet(isPresented: $showKeymapSheet) {
             KeyMappingEditorSheet(
                 gameTitle: gameTitle,
@@ -182,16 +231,26 @@ struct VirtualControllerOverlay: View {
     
     // MARK: - 渲染动态可拖拽按键
     @ViewBuilder
-    private func renderDraggableButton(btn: Binding<CustomActionButton>, screenSize: CGSize) -> some View {
-        let margin: CGFloat = 38
-        let posX = min(max(margin, screenSize.width + btn.wrappedValue.relativeX), max(margin, screenSize.width - margin))
-        let posY = min(max(100, screenSize.height + btn.wrappedValue.relativeY), max(100, screenSize.height - margin))
+    private func renderDraggableButton(btn: Binding<CustomActionButton>, screenSize: CGSize, safeInsets: EdgeInsets, isPortrait: Bool) -> some View {
+        let scale = CGFloat(controllerScale)
+        let marginX: CGFloat = max(34 * scale, safeInsets.trailing + 28 * scale)
+        let minX: CGFloat = max(34 * scale, safeInsets.leading + 28 * scale)
+        let marginBottom: CGFloat = max(34 * scale, safeInsets.bottom + 28 * scale)
+        let relX = btn.wrappedValue.xOffset(isPortrait: isPortrait)
+        let relY = btn.wrappedValue.yOffset(isPortrait: isPortrait)
+        let posX = min(max(minX, screenSize.width - safeInsets.trailing + relX), max(minX, screenSize.width - marginX))
+        let posY = min(max(100, screenSize.height - safeInsets.bottom + relY), max(100, screenSize.height - marginBottom))
         
         ZStack {
             GlassActionButton(
                 label: btn.wrappedValue.label,
                 subLabel: btn.wrappedValue.subLabel,
-                primaryColor: btn.wrappedValue.color
+                primaryColor: btn.wrappedValue.color,
+                triggerMode: btn.wrappedValue.triggerMode,
+                scale: scale,
+                minimalStyle: minimalStyle,
+                resetSignal: keyResetSignal,
+                onInteraction: bumpActivity
             ) { isDown in
                 if !isLayoutEditMode {
                     sendKeyEvent(key: btn.wrappedValue.key, code: btn.wrappedValue.code, isDown: isDown)
@@ -203,7 +262,7 @@ struct VirtualControllerOverlay: View {
                 Circle()
                     .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [4, 4]))
                     .foregroundStyle(Color.yellow.opacity(0.8))
-                    .frame(width: 70, height: 70)
+                    .frame(width: 70 * scale, height: 70 * scale)
             }
         }
         .position(x: posX, y: posY)
@@ -214,8 +273,13 @@ struct VirtualControllerOverlay: View {
                     let id = btn.wrappedValue.id
                     if actionDragStart[id] == nil { actionDragStart[id] = CGPoint(x: posX, y: posY) }
                     guard let start = actionDragStart[id] else { return }
-                    btn.wrappedValue.relativeX = min(max(margin, start.x + value.translation.width), max(margin, screenSize.width - margin)) - screenSize.width
-                    btn.wrappedValue.relativeY = min(max(100, start.y + value.translation.height), max(100, screenSize.height - margin)) - screenSize.height
+                    let clampedX = min(max(minX, start.x + value.translation.width), max(minX, screenSize.width - marginX))
+                    let clampedY = min(max(100, start.y + value.translation.height), max(100, screenSize.height - marginBottom))
+                    btn.wrappedValue.setOffset(
+                        x: clampedX - (screenSize.width - safeInsets.trailing),
+                        y: clampedY - (screenSize.height - safeInsets.bottom),
+                        isPortrait: isPortrait
+                    )
                 }
                 .onEnded { _ in
                     actionDragStart[btn.wrappedValue.id] = nil
@@ -224,6 +288,19 @@ struct VirtualControllerOverlay: View {
                 }
             : nil
         )
+    }
+
+    private func bumpActivity() {
+        idleDimWorkItem?.cancel()
+        if isAutoDimmed {
+            isAutoDimmed = false
+        }
+        guard autoDimEnabled && !isLayoutEditMode else { return }
+        let work = DispatchWorkItem {
+            isAutoDimmed = true
+        }
+        idleDimWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0, execute: work)
     }
     
     // MARK: - 发送键盘事件到 WebKit
@@ -241,6 +318,7 @@ struct VirtualControllerOverlay: View {
     }
 
     private func releaseKeys() {
+        keyResetSignal &+= 1
         webView?.evaluateJavaScript("window.__emuReleaseKeys?.()", completionHandler: nil)
     }
     // MARK: - 顶部工具栏胶囊内容

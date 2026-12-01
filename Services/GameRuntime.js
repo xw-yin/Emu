@@ -174,13 +174,48 @@
             log('error', '存档未写回磁盘（已保留本地副本）: ' + name + ': ' + describe(error));
         });
     }
+    function writeDirectSync(name, value) {
+        const xhr = new XMLHttpRequest();
+        xhr.open(value === null ? 'DELETE' : 'PUT', '/save/' + encodeURIComponent(name), false);
+        if (typeof xhr.setRequestHeader === 'function') {
+            xhr.setRequestHeader('X-Emu-Session', bootstrap.session);
+            if (value !== null) xhr.setRequestHeader('Content-Type', 'text/plain; charset=utf-8');
+        }
+        xhr.send(value === null ? null : value);
+        return xhr.status === 200 && xhr.responseText === 'OK';
+    }
     function writeMV(name, value) {
         // MV's API is synchronous. Journal first, then acknowledge to the engine.
-        // Quota/security errors propagate instead of falsely reporting success.
-        localStorage.setItem(prefix + name, JSON.stringify(value));
-        pending[name] = value;
-        update(name, value);
-        flush(name, value);
+        // 若大存档触发 localStorage 5MB 配额限制，自动降级为同步直通写入原生磁盘，避免存盘失败。
+        try {
+            localStorage.setItem(prefix + name, JSON.stringify(value));
+            pending[name] = value;
+            update(name, value);
+            flush(name, value);
+            return;
+        } catch (storageError) {
+            let writtenDirectly = false;
+            try { writtenDirectly = writeDirectSync(name, value); } catch (_) {}
+            if (!writtenDirectly) throw storageError;
+            try { localStorage.removeItem(prefix + name); } catch (_) {}
+            for (const key of journalAliases.get(name) || []) {
+                try { localStorage.removeItem(key); } catch (_) {}
+            }
+            journalAliases.delete(name);
+            delete pending[name];
+            update(name, value);
+            log('info', '存档体积较大，已绕过 localStorage 配额直通写入磁盘: ' + name);
+        }
+    }
+    function trimSaveCache(urgent = false) {
+        for (const name of [...cacheOrder.keys()]) {
+            if (Object.prototype.hasOwnProperty.call(pending, name)) continue;
+            // 始终保留小体积高频核心索引，优先释放大体积存档槽位正文和 .bak 备份
+            if (urgent ? (name !== 'config.rpgsave' && name !== 'global.rpgsave')
+                       : (/^file\d+\.rpgsave(\.bak)?$/.test(name) || name.endsWith('.bak'))) {
+                forget(name);
+            }
+        }
     }
     try {
         for (let i = 0; i < localStorage.length; i++) {
@@ -274,7 +309,13 @@
             migrateMV(sm);
             sm.load = sm.loadFromLocalFile = readMV;
             sm.save = sm.saveToLocalFile = function (id, json) {
-                JSON.parse(json);
+                // 轻量首尾校验替代全树 JSON.parse，避免大存档存盘瞬间额外分配几十 MB 临时对象
+                if (typeof json !== 'string') throw new Error('无效的存档内容');
+                const trimmed = json.trim();
+                if (!((trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+                      (trimmed.startsWith('[') && trimmed.endsWith(']')))) {
+                    throw new Error('无效的存档 JSON 格式');
+                }
                 writeMV(mvName(id), window.LZString.compressToBase64(json));
             };
             sm.exists = sm.localFileExists = id => hasFile(mvName(id));
@@ -847,8 +888,9 @@
             }
         }
 
-        // 3. 收紧 MV 静态 Image 复用池并触发 PIXI 纹理垃圾收集 (Texture GC)
+        // 3. 收紧 MV 静态 Image 复用池、清理大存档内存正文并触发 PIXI 纹理垃圾收集 (Texture GC)
         trimReuseImagePool(urgent ? 0 : 8);
+        trimSaveCache(urgent);
         const renderer = window.Graphics?._renderer;
         if (renderer?.textureGC && typeof renderer.textureGC.run === 'function') {
             try { renderer.textureGC.run(); } catch (_) {}

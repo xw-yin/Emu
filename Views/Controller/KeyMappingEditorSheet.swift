@@ -18,6 +18,15 @@ struct KeyMappingEditorSheet: View {
     @State private var buttonLabel: String = "C"
     @State private var buttonSubLabel: String = "ACT"
     @State private var selectedColor: String = "cyan"
+    @State private var selectedTriggerMode: ButtonTriggerMode = .momentary
+
+    // 控制器手感与外观偏好（全局持久化）
+    @AppStorage("controllerOpacity") private var controllerOpacity: Double = 0.78
+    @AppStorage("controllerScale") private var controllerScale: Double = 1.0
+    @AppStorage("controller8WayDpad") private var enable8WayDpad: Bool = false
+    @AppStorage("controllerHapticsEnabled") private var hapticsEnabled: Bool = true
+    @AppStorage("controllerAutoDim") private var autoDimEnabled: Bool = true
+    @AppStorage("controllerMinimalStyle") private var minimalStyle: Bool = false
     
     private let availableColors = ["cyan", "pink", "mint", "orange", "purple", "yellow"]
     
@@ -64,6 +73,10 @@ struct KeyMappingEditorSheet: View {
                         .padding(16)
                         .liquidGlass(cornerRadius: 18, strokeOpacity: 0.2)
                         .padding(.horizontal, 20)
+
+                        // 2b. 控制器手感、外观与省电设置
+                        controllerPreferencesSection
+                            .padding(.horizontal, 20)
                         
                         // 3. 当前按键清单与管理 (支持点击直接编辑)
                         VStack(alignment: .leading, spacing: 14) {
@@ -141,6 +154,15 @@ struct KeyMappingEditorSheet: View {
                             Text("(\(sub))")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.white.opacity(0.5))
+                        }
+                        if btn.wrappedValue.triggerMode != .momentary {
+                            Text(btn.wrappedValue.triggerMode.displayName)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(btn.wrappedValue.triggerMode == .toggle ? Color.yellow : Color.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.white.opacity(0.12))
+                                .clipShape(Capsule())
                         }
                     }
                     
@@ -225,6 +247,7 @@ struct KeyMappingEditorSheet: View {
         buttonLabel = defaultKey.label
         buttonSubLabel = "交互"
         selectedColor = "cyan"
+        selectedTriggerMode = .momentary
         showingKeyModal = true
     }
     
@@ -234,6 +257,7 @@ struct KeyMappingEditorSheet: View {
         buttonLabel = btn.label
         buttonSubLabel = btn.subLabel ?? ""
         selectedColor = btn.colorName
+        selectedTriggerMode = btn.triggerMode
         
         // 查找现有匹配按键
         if let match = KeyRegistry.allKeys.first(where: { $0.code == btn.code || $0.key == btn.key }) {
@@ -366,6 +390,30 @@ struct KeyMappingEditorSheet: View {
                                             selectedColor = color
                                         }
                                 }
+                            }
+                            .padding(14)
+                            .liquidGlass(cornerRadius: 16, strokeOpacity: 0.15)
+                        }
+                        .padding(.horizontal, 16)
+
+                        // 6. 触发模式（普通 / 锁定常按 / 自动连发）
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("按键触发模式")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.6))
+                                .textCase(.uppercase)
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                Picker("触发模式", selection: $selectedTriggerMode) {
+                                    ForEach(ButtonTriggerMode.allCases) { mode in
+                                        Text(mode.displayName).tag(mode)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+
+                                Text(selectedTriggerMode.description)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.65))
                             }
                             .padding(14)
                             .liquidGlass(cornerRadius: 16, strokeOpacity: 0.15)
@@ -588,6 +636,7 @@ struct KeyMappingEditorSheet: View {
             btn.key = key
             btn.code = code
             btn.colorName = selectedColor
+            btn.triggerMode = selectedTriggerMode
             
             if let idx = currentProfile.actionButtons.firstIndex(where: { $0.id == btn.id }) {
                 currentProfile.actionButtons[idx] = btn
@@ -601,7 +650,8 @@ struct KeyMappingEditorSheet: View {
                 code: code,
                 colorName: selectedColor,
                 relativeX: -140,
-                relativeY: -90
+                relativeY: -90,
+                triggerMode: selectedTriggerMode
             )
             currentProfile.actionButtons.append(newBtn)
         }
@@ -622,6 +672,93 @@ struct KeyMappingEditorSheet: View {
         }
     }
     
+    // MARK: - 控制器手感、外观与省电设置
+    private var controllerPreferencesSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("控制器手感与外观")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.white.opacity(0.6))
+                .textCase(.uppercase)
+
+            VStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("按键透明度")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Text("\(Int(controllerOpacity * 100))%")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.cyan)
+                    }
+                    Slider(value: $controllerOpacity, in: 0.20...1.0, step: 0.05)
+                        .tint(.cyan)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("按键缩放尺寸")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Text("\(Int(controllerScale * 100))%")
+                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.cyan)
+                    }
+                    Slider(value: $controllerScale, in: 0.75...1.25, step: 0.05)
+                        .tint(.cyan)
+                }
+
+                Divider().overlay(Color.white.opacity(0.1))
+
+                Toggle(isOn: $enable8WayDpad) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("方向键 8 向斜走")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text("关闭时为 4 向并启用 ±8° 防抖")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                }
+                .tint(.cyan)
+
+                Toggle(isOn: $hapticsEnabled) {
+                    Text("按键震动反馈")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .tint(.cyan)
+
+                Toggle(isOn: $autoDimEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("闲置自动淡出")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text("4 秒无操作自动变淡，触摸立刻恢复")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                }
+                .tint(.cyan)
+
+                Toggle(isOn: $minimalStyle) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("极简低开销透明样式")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                        Text("关闭毛玻璃实时模糊，降低 GPU 合成开销")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                }
+                .tint(.cyan)
+            }
+            .padding(16)
+            .liquidGlass(cornerRadius: 18, strokeOpacity: 0.2)
+        }
+    }
+
     private func saveAndSync() {
         KeyMappingManager.shared.saveProfile(currentProfile, for: gameTitle)
         onProfileUpdated()

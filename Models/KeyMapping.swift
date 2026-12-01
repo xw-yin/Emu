@@ -1,5 +1,30 @@
 import SwiftUI
 
+/// 按键触发模式
+enum ButtonTriggerMode: String, Codable, CaseIterable, Hashable, Identifiable {
+    case momentary = "momentary"   // 普通按住
+    case toggle = "toggle"         // 切换锁定（点一下常按，再点一下松开）
+    case turbo = "turbo"           // 自动连发（按住持续连点）
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .momentary: return "普通"
+        case .toggle: return "锁定"
+        case .turbo: return "连发"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .momentary: return "按住触发，松手释放"
+        case .toggle: return "点一次保持按下，再点一次松开（适合奔跑/跳过）"
+        case .turbo: return "按住自动高速连点（适合过长剧情）"
+        }
+    }
+}
+
 /// 单个自定义动作按键定义
 struct CustomActionButton: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
@@ -8,10 +33,84 @@ struct CustomActionButton: Identifiable, Codable, Hashable {
     var key: String                // 键盘 key (如 "q", "Tab", "m")
     var code: String               // 键盘 code (如 "KeyQ", "Tab", "KeyM")
     var colorName: String          // 主题色 (cyan, pink, mint, orange, purple, yellow)
-    var relativeX: CGFloat         // 相对屏幕右下角的水平偏移 (负数)
-    var relativeY: CGFloat         // 相对屏幕底部的垂直偏移 (负数)
+    var relativeX: CGFloat         // 横屏相对屏幕右下角的水平偏移 (负数)
+    var relativeY: CGFloat         // 横屏相对屏幕底部的垂直偏移 (负数)
+    var portraitRelativeX: CGFloat? = nil // 竖屏独立水平偏移
+    var portraitRelativeY: CGFloat? = nil // 竖屏独立垂直偏移
     var size: CGFloat = 58         // 按钮大小
     var isDeletable: Bool = true   // 是否允许删除
+    var triggerMode: ButtonTriggerMode = .momentary // 触发模式（普通/锁定/连发）
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, subLabel, key, code, colorName
+        case relativeX, relativeY, portraitRelativeX, portraitRelativeY
+        case size, isDeletable, triggerMode
+    }
+
+    init(
+        id: UUID = UUID(),
+        label: String,
+        subLabel: String? = nil,
+        key: String,
+        code: String,
+        colorName: String,
+        relativeX: CGFloat,
+        relativeY: CGFloat,
+        portraitRelativeX: CGFloat? = nil,
+        portraitRelativeY: CGFloat? = nil,
+        size: CGFloat = 58,
+        isDeletable: Bool = true,
+        triggerMode: ButtonTriggerMode = .momentary
+    ) {
+        self.id = id
+        self.label = label
+        self.subLabel = subLabel
+        self.key = key
+        self.code = code
+        self.colorName = colorName
+        self.relativeX = relativeX
+        self.relativeY = relativeY
+        self.portraitRelativeX = portraitRelativeX
+        self.portraitRelativeY = portraitRelativeY
+        self.size = size
+        self.isDeletable = isDeletable
+        self.triggerMode = triggerMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        label = try c.decode(String.self, forKey: .label)
+        subLabel = try c.decodeIfPresent(String.self, forKey: .subLabel)
+        key = try c.decode(String.self, forKey: .key)
+        code = try c.decode(String.self, forKey: .code)
+        colorName = try c.decode(String.self, forKey: .colorName)
+        relativeX = try c.decode(CGFloat.self, forKey: .relativeX)
+        relativeY = try c.decode(CGFloat.self, forKey: .relativeY)
+        portraitRelativeX = try c.decodeIfPresent(CGFloat.self, forKey: .portraitRelativeX)
+        portraitRelativeY = try c.decodeIfPresent(CGFloat.self, forKey: .portraitRelativeY)
+        size = try c.decodeIfPresent(CGFloat.self, forKey: .size) ?? 58
+        isDeletable = try c.decodeIfPresent(Bool.self, forKey: .isDeletable) ?? true
+        triggerMode = try c.decodeIfPresent(ButtonTriggerMode.self, forKey: .triggerMode) ?? .momentary
+    }
+
+    func xOffset(isPortrait: Bool) -> CGFloat {
+        isPortrait ? (portraitRelativeX ?? relativeX) : relativeX
+    }
+
+    func yOffset(isPortrait: Bool) -> CGFloat {
+        isPortrait ? (portraitRelativeY ?? relativeY) : relativeY
+    }
+
+    mutating func setOffset(x: CGFloat, y: CGFloat, isPortrait: Bool) {
+        if isPortrait {
+            portraitRelativeX = x
+            portraitRelativeY = y
+        } else {
+            relativeX = x
+            relativeY = y
+        }
+    }
     
     var color: Color {
         switch colorName.lowercased() {
@@ -29,9 +128,29 @@ struct CustomActionButton: Identifiable, Codable, Hashable {
 struct GameKeyProfile: Identifiable, Codable {
     var id: UUID = UUID()
     var profileName: String
-    var dpadRelativeX: CGFloat = 28    // 十字键距左边距
-    var dpadRelativeY: CGFloat = 24    // 十字键距底边距
+    var dpadRelativeX: CGFloat = 28    // 横屏十字键距左边距
+    var dpadRelativeY: CGFloat = 24    // 横屏十字键距底边距
+    var portraitDpadRelativeX: CGFloat? = nil // 竖屏独立十字键距左边距
+    var portraitDpadRelativeY: CGFloat? = nil // 竖屏独立十字键距底边距
     var actionButtons: [CustomActionButton]
+
+    func dpadX(isPortrait: Bool) -> CGFloat {
+        isPortrait ? (portraitDpadRelativeX ?? dpadRelativeX) : dpadRelativeX
+    }
+
+    func dpadY(isPortrait: Bool) -> CGFloat {
+        isPortrait ? (portraitDpadRelativeY ?? dpadRelativeY) : dpadRelativeY
+    }
+
+    mutating func setDpad(x: CGFloat, y: CGFloat, isPortrait: Bool) {
+        if isPortrait {
+            portraitDpadRelativeX = x
+            portraitDpadRelativeY = y
+        } else {
+            dpadRelativeX = x
+            dpadRelativeY = y
+        }
+    }
     
     /// 标准 RPG Maker 预设 (Z, X, Shift)
     static var standardRPG: GameKeyProfile {

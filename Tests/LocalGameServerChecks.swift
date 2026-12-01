@@ -25,9 +25,9 @@ struct LocalGameServerChecks {
     }
 
     @MainActor
-    static func start(_ server: LocalGameServer, root: URL, saves: URL? = nil) async throws {
+    static func start(_ server: LocalGameServer, root: URL, saves: URL? = nil, mirror: Bool = false) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            server.start(serving: root, saveDirectory: saves) { continuation.resume(with: $0) }
+            server.start(serving: root, saveDirectory: saves, mirrorSavesToSource: mirror) { continuation.resume(with: $0) }
         }
     }
 
@@ -255,6 +255,23 @@ struct LocalGameServerChecks {
         let afterDelete = try await bootstrap()
         let afterDeleteMeta = afterDelete["savesMeta"] as! [String: [String: Any]]
         try require(afterDeleteMeta["file2.rpgsave"] == nil, "Do not resurrect deleted imports")
+        // Verify mirrorSavesToSource writes back to external game save folder without leaking .bak files
+        try await start(server, root: root, saves: privateSaves, mirror: true)
+        try await waitForServer(server)
+        let mirrorBoot = try await bootstrap()
+        let mirrorSession = mirrorBoot["session"] as! String
+        let (_, mirrorWrite) = try await request("/save/file3.rpgsave", method: "PUT", body: "mirrored-data", session: mirrorSession)
+        try require(mirrorWrite.statusCode == 200, "Mirrored save write succeeds")
+        let (_, bakWrite) = try await request("/save/file3.rpgsave.bak", method: "PUT", body: "bak-data", session: mirrorSession)
+        try require(bakWrite.statusCode == 200, "Backup write succeeds")
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let mirroredFile = root.appendingPathComponent("save/file3.rpgsave")
+        try require(try String(contentsOf: mirroredFile, encoding: .utf8) == "mirrored-data", "Mirror writes save back to source folder")
+        try require(!fm.fileExists(atPath: root.appendingPathComponent("save/file3.rpgsave.bak").path), "Do not mirror .bak files into source folder")
+        let (_, mirrorDelete) = try await request("/save/file3.rpgsave", method: "DELETE", session: mirrorSession)
+        try require(mirrorDelete.statusCode == 200, "Mirrored save delete succeeds")
+        try await Task.sleep(nanoseconds: 200_000_000)
+        try require(!fm.fileExists(atPath: mirroredFile.path), "Mirror removes deleted save from source folder")
         print("PASS: LocalGameServer integration checks")
     }
 }

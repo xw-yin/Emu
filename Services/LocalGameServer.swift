@@ -15,10 +15,13 @@ final class LocalGameServer: ObservableObject {
     private var listener: NWListener?
     private var rootDirectoryURL: URL?
     private var persistentSaveDirectory: URL?
+    private var mirrorSavesToSource = false
     private var sessionID = UUID()
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     // 使用高速串行队列（遵循 Apple Network.framework 对单连接串行化的严格要求，杜绝死锁与丢包）
     private let queue = DispatchQueue(label: "com.emu.localserver", qos: .userInteractive)
+    // 串行后台队列：负责将外部游戏存档镜像写回游戏源目录，保证写序一致且不阻塞 HTTP 响应
+    private let mirrorQueue = DispatchQueue(label: "com.emu.savemirror", qos: .utility)
     // Provider coordination/materialization must not block HTTP acceptance or saves.
     private let resourceQueue: OperationQueue = {
         let queue = OperationQueue()
@@ -41,7 +44,7 @@ final class LocalGameServer: ObservableObject {
     private init() {}
     
     /// Prepare external files off the UI thread, then publish listener state on main.
-    func start(serving directoryURL: URL, saveDirectory: URL? = nil,
+    func start(serving directoryURL: URL, saveDirectory: URL? = nil, mirrorSavesToSource: Bool = false,
                completion: @escaping (Result<Void, Error>) -> Void) {
         stop()
         lastError = nil
@@ -51,6 +54,7 @@ final class LocalGameServer: ObservableObject {
         queue.async {
             let result = Result<Void, Error> {
                 self.rootDirectoryURL = directoryURL
+                self.mirrorSavesToSource = (saveDirectory != nil) && mirrorSavesToSource
                 let encKey = self.loadEncryptionKey(root: directoryURL)
                 self.cacheLock.lock()
                 self.sharedRootURL = directoryURL
@@ -84,7 +88,9 @@ final class LocalGameServer: ObservableObject {
                 do {
                     try result.get()
                     if saveDirectory != nil {
-                        GameLogManager.shared.log("外部游戏存档已使用 App 内独立目录，原游戏文件保持不变")
+                        GameLogManager.shared.log(mirrorSavesToSource
+                            ? "外部游戏存档已使用 App 内独立目录，并同步写回游戏源目录"
+                            : "外部游戏存档已使用 App 内独立目录，原游戏文件保持不变")
                     }
                     try self.startListener(preferredPort: 8080)
                     completion(.success(()))
@@ -168,6 +174,7 @@ final class LocalGameServer: ObservableObject {
             self.sessionID = UUID()
             self.rootDirectoryURL = nil
             self.persistentSaveDirectory = nil
+            self.mirrorSavesToSource = false
             for connection in self.connections.values { connection.cancel() }
             self.connections.removeAll()
         }
@@ -595,6 +602,51 @@ final class LocalGameServer: ObservableObject {
         return contained(url, in: persistentSaveDirectory ?? root) ? url : nil
     }
 
+    private func sourceSaveURL(path: String, root: URL) -> URL? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[0].isEmpty, parts[1] == "save" else { return nil }
+        let name = String(parts[2])
+        // 不同步临时 .bak 备份文件，避免污染源目录
+        guard isSaveName(name), !name.lowercased().hasSuffix(".bak") else { return nil }
+        let directory = resolveCaseInsensitiveFile(root: root, relativePath: "save") ?? root.appendingPathComponent("save")
+        let url = resolveCaseInsensitiveFile(root: directory, relativePath: name) ?? directory.appendingPathComponent(name)
+        return contained(url, in: root) ? url : nil
+    }
+
+    private func mirrorSaveToSource(path: String, body: Data?) {
+        guard mirrorSavesToSource, persistentSaveDirectory != nil,
+              let root = rootDirectoryURL,
+              let sourceURL = sourceSaveURL(path: path, root: root) else { return }
+        mirrorQueue.async {
+            var coordinationError: NSError?
+            var writeError: Error?
+            let fm = FileManager.default
+            if let body {
+                NSFileCoordinator().coordinate(writingItemAt: sourceURL, options: .forReplacing, error: &coordinationError) { target in
+                    do {
+                        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        try body.write(to: target, options: .atomic)
+                    } catch {
+                        writeError = error
+                    }
+                }
+            } else {
+                NSFileCoordinator().coordinate(writingItemAt: sourceURL, options: .forDeleting, error: &coordinationError) { target in
+                    do {
+                        if fm.fileExists(atPath: target.path) {
+                            try fm.removeItem(at: target)
+                        }
+                    } catch {
+                        writeError = error
+                    }
+                }
+            }
+            if let err = coordinationError ?? writeError {
+                GameLogManager.shared.log("存档同步写回源目录失败（App 内存档已安全保存）\(path): \(err.localizedDescription)", level: .warning)
+            }
+        }
+    }
+
     private func handleSaveWrite(path: String, body: Data, connection: NWConnection) {
         guard let url = saveURL(path: path) else {
             sendResponse(connection: connection, statusCode: 403, headers: [:], body: Data("Invalid save path".utf8))
@@ -603,6 +655,7 @@ final class LocalGameServer: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try body.write(to: url, options: .atomic)
+            mirrorSaveToSource(path: path, body: body)
             sendResponse(connection: connection, statusCode: 200, headers: [:], body: Data("OK".utf8))
         } catch {
             GameLogManager.shared.log("存档写入失败 \(path): \(error.localizedDescription)", level: .error)
@@ -617,6 +670,7 @@ final class LocalGameServer: ObservableObject {
         }
         do {
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+            mirrorSaveToSource(path: path, body: nil)
             sendResponse(connection: connection, statusCode: 200, headers: [:], body: Data("OK".utf8))
         } catch {
             GameLogManager.shared.log("存档删除失败 \(path): \(error.localizedDescription)", level: .error)

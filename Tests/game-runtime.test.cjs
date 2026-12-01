@@ -783,6 +783,36 @@ test('MV quota errors cannot report a successful save or alter the cached file',
     assert.throws(() => sm.save(1, '{"new":true}'), /QuotaExceededError/);
     assert.equal(sm.load(1), '{"old":true}');
 });
+test('MV oversized save bypasses localStorage quota via synchronous native PUT and purges slot cache on memory pressure', async () => {
+    const env = environment({saves: {'config.rpgsave': '{"cfg":1}', 'file1.rpgsave': '{"old":true}'}});
+    const putCalls = [];
+    const OrigXHR = env.ctx.XMLHttpRequest;
+    env.ctx.XMLHttpRequest = class extends OrigXHR {
+        open(method, url, async) { this._method = method; this._url = url; super.open(method, url, async); }
+        setRequestHeader() {}
+        send(body) {
+            if (this._method === 'PUT') {
+                putCalls.push({url: this._url, body});
+                this.status = 200;
+                this.responseText = 'OK';
+                return;
+            }
+            return super.send(body);
+        }
+    };
+    const sm = mv(env);
+    await env.ready;
+    assert.equal(sm.load(-1), '{"cfg":1}');
+    env.ctx.localStorage.setItem = () => { throw new Error('QuotaExceededError'); };
+    sm.save(1, '{"oversized":true}');
+    assert.equal(putCalls.length, 1);
+    assert.equal(putCalls[0].url, '/save/file1.rpgsave');
+    assert.equal(sm.load(1), '{"oversized":true}');
+    // Memory purge clears non-pending slot cache while keeping config.rpgsave
+    env.ctx.__emuPurgeMemory(false);
+    const stats = env.ctx.__emuSaveCacheStats();
+    assert.equal(stats.files, 1);
+});
 test('MV backup/restore preserves compressed bytes and removes backup', async () => {
     const env = environment({saves: {'file1.rpgsave': 'zip:{"old":true}'}});
     const sm = mv(env);

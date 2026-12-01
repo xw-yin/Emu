@@ -21,6 +21,7 @@ struct GamePlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("gameOrientation") private var gameOrientation = "auto"
     @AppStorage("keepScreenAwake") private var keepScreenAwake = true
+    @AppStorage("mirrorSavesToSource") private var mirrorSavesToSource = true
     
     var body: some View {
         ZStack {
@@ -126,7 +127,8 @@ struct GamePlayerView: View {
         }
         
         let saveDirectory = game.isExternalStorage ? GameLibraryManager.privateSaveDirectory(for: game) : nil
-        LocalGameServer.shared.start(serving: rootURL, saveDirectory: saveDirectory) { result in
+        LocalGameServer.shared.start(serving: rootURL, saveDirectory: saveDirectory,
+                                     mirrorSavesToSource: game.isExternalStorage && mirrorSavesToSource) { result in
             guard !didCleanup else { return }
             if case .failure(let error) = result {
                 let msg = "本地服务启动失败: \(error.localizedDescription)"
