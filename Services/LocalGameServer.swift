@@ -2,6 +2,8 @@ import Foundation
 import Network
 import CryptoKit
 import Combine
+import ImageIO
+import UniformTypeIdentifiers
 
 /// 纯原生 Swift 实现的高性能本地 HTTP 服务器（基于 Network.framework，0 外部第三方依赖）
 /// 专为解决 iOS WKWebView 运行 RPG Maker MV/MZ 时的 CORS 跨域、静态资源极速秒开、
@@ -28,6 +30,8 @@ final class LocalGameServer: ObservableObject {
     
     // 路径大小写匹配内存高速缓存（大幅减少 APFS 磁盘目录遍历开销）
     private var resolvedPathCache = [String: URL]()
+    private var sharedRootURL: URL?
+    private var encryptionKeyBytes: [UInt8]?
     private let cacheLock = NSLock()
     
     @Published private(set) var isRunning: Bool = false
@@ -47,6 +51,11 @@ final class LocalGameServer: ObservableObject {
         queue.async {
             let result = Result<Void, Error> {
                 self.rootDirectoryURL = directoryURL
+                let encKey = self.loadEncryptionKey(root: directoryURL)
+                self.cacheLock.lock()
+                self.sharedRootURL = directoryURL
+                self.encryptionKeyBytes = encKey
+                self.cacheLock.unlock()
                 if let destination = saveDirectory {
                     let fm = FileManager.default
                     try fm.createDirectory(at: destination, withIntermediateDirectories: true)
@@ -164,6 +173,8 @@ final class LocalGameServer: ObservableObject {
         }
         cacheLock.lock()
         resolvedPathCache.removeAll()
+        sharedRootURL = nil
+        encryptionKeyBytes = nil
         cacheLock.unlock()
     }
     
@@ -803,7 +814,15 @@ final class LocalGameServer: ObservableObject {
             }
         }
 
-        let totalCount = needsAdapter ? fileData.count : resource.size
+        var hasInMemoryBody = needsAdapter
+        if !hasInMemoryBody, method == "GET", requestHeaders["range"] == nil,
+           let downscaled = downscaleLargeImageIfNeeded(url: targetFileURL, relativePath: sanitizedPath,
+                                                        size: resource.size, modified: resource.modified) {
+            fileData = downscaled
+            hasInMemoryBody = true
+        }
+
+        let totalCount = hasInMemoryBody ? fileData.count : resource.size
         let mime = mimeType(for: targetFileURL.pathExtension)
         
         // 4. 解析 HTTP Range 请求 (iOS WebKit 流媒体核心要求)
@@ -846,7 +865,7 @@ final class LocalGameServer: ObservableObject {
             headers.merge(cacheHeaders) { _, new in new }
             if method == "HEAD" {
                 sendResponse(connection: connection, statusCode: 206, headers: headers, body: Data())
-            } else if needsAdapter {
+            } else if hasInMemoryBody {
                 sendResponse(connection: connection, statusCode: 206, headers: headers,
                              body: fileData.subdata(in: start..<(start + chunkLength)))
             } else {
@@ -885,7 +904,7 @@ final class LocalGameServer: ObservableObject {
         ]
         
         headers.merge(cacheHeaders) { _, new in new }
-        if method == "HEAD" || needsAdapter {
+        if method == "HEAD" || hasInMemoryBody {
             sendResponse(connection: connection, statusCode: 200, headers: headers, body: method == "HEAD" ? Data() : fileData)
         } else {
             sendFile(connection: connection, statusCode: 200, headers: headers,
@@ -1016,6 +1035,144 @@ final class LocalGameServer: ObservableObject {
         headerString += "\r\n"
         
         return Data(headerString.utf8)
+    }
+
+    // MARK: - 原生资源解析、RPG Maker 加密还原与硬件大图降采样
+
+    private func loadEncryptionKey(root: URL) -> [UInt8]? {
+        guard let systemURL = resolveCaseInsensitiveFile(root: root, relativePath: "data/System.json"),
+              contained(systemURL, in: root),
+              let data = try? Data(contentsOf: systemURL),
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let hex = json["encryptionKey"] as? String else {
+            return nil
+        }
+        let cleaned = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count == 32 else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(16)
+        var idx = cleaned.startIndex
+        for _ in 0..<16 {
+            let next = cleaned.index(idx, offsetBy: 2)
+            guard let b = UInt8(cleaned[idx..<next], radix: 16) else { return nil }
+            bytes.append(b)
+            idx = next
+        }
+        return bytes
+    }
+
+    /// 供 NativeAudioEngine 使用：解析游戏内音频路径（大小写不敏感、.ogg/.m4a 自动回退、支持加密扩展名 .rpgmvo/.ogg_/.rpgmvm/.m4a_）
+    func resolveAudioAsset(relativePath: String) -> (url: URL, isEncrypted: Bool)? {
+        cacheLock.lock()
+        let root = sharedRootURL
+        cacheLock.unlock()
+        guard let root else { return nil }
+
+        var cleaned = relativePath
+        if let qIdx = cleaned.firstIndex(of: "?") { cleaned = String(cleaned[..<qIdx]) }
+        if let range = cleaned.range(of: "://") {
+            let afterScheme = cleaned[range.upperBound...]
+            if let slashIdx = afterScheme.firstIndex(of: "/") {
+                cleaned = String(afterScheme[slashIdx...])
+            }
+        }
+        cleaned = (cleaned.removingPercentEncoding ?? cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleaned.isEmpty else { return nil }
+
+        let base = (cleaned as NSString).deletingPathExtension
+        let ext = (cleaned as NSString).pathExtension.lowercased()
+        let candidates: [(String, Bool)] = [
+            (cleaned, ["rpgmvo", "rpgmvm", "ogg_", "m4a_"].contains(ext)),
+            (base + ".ogg", false),
+            (base + ".m4a", false),
+            (base + ".mp3", false),
+            (base + ".wav", false),
+            (base + ".rpgmvo", true),
+            (base + ".ogg_", true),
+            (base + ".rpgmvm", true),
+            (base + ".m4a_", true)
+        ]
+        var seen = Set<String>()
+        for (candidate, encrypted) in candidates where seen.insert(candidate.lowercased()).inserted {
+            if let matched = resolveCaseInsensitiveFile(root: root, relativePath: candidate),
+               contained(matched, in: root) {
+                return (matched, encrypted)
+            }
+        }
+        return nil
+    }
+
+    /// 原生还原 RPG Maker MV/MZ 加密资源（跳过 16 字节头并对前 16 字节与 encryptionKey 异或）
+    func decryptRPGMakerData(_ data: Data) -> Data? {
+        cacheLock.lock()
+        let key = encryptionKeyBytes
+        cacheLock.unlock()
+        guard let key, key.count == 16, data.count > 32 else { return nil }
+        var body = Data(data.dropFirst(16))
+        body.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<16 {
+                ptr[i] ^= key[i]
+            }
+        }
+        return body
+    }
+
+    /// 硬件安全大图降采样：仅对白名单独立全图目录（pictures/parallaxes/battlebacks/titles）中
+    /// 超过 2048px 的巨型贴图做 ImageIO 硬件等比缩图（封顶 1536px），绝不触碰按格子切块的 tilesets/characters/faces/system。
+    private func downscaleLargeImageIfNeeded(url: URL, relativePath: String, size: Int, modified: TimeInterval) -> Data? {
+        let lowerPath = relativePath.lowercased()
+        let ext = url.pathExtension.lowercased()
+        guard ["png", "jpg", "jpeg", "webp"].contains(ext) else { return nil }
+        let safeFolders = ["img/pictures/", "img/parallaxes/", "img/battlebacks1/", "img/battlebacks2/", "img/titles1/", "img/titles2/"]
+        guard safeFolders.contains(where: { lowerPath.contains($0) }) else { return nil }
+        // 仅读取图片头部分辨率，不解码像素，耗时 <0.2ms
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int else {
+            return nil
+        }
+        let maxSide = max(width, height)
+        let threshold = 2048
+        let targetMaxSide = 1536
+        guard maxSide > threshold else { return nil }
+
+        // 命中磁盘缩图缓存则直接返回
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("EmuDownscaledImages", isDirectory: true)
+        let cacheKey = SHA256.hash(data: Data("\(url.path)|\(size)|\(modified)|\(targetMaxSide)".utf8))
+            .map { String(format: "%02x", $0) }.joined() + "." + (ext == "jpg" || ext == "jpeg" ? "jpg" : "png")
+        let cacheFile = cacheDir?.appendingPathComponent(cacheKey)
+        if let cacheFile, let cached = try? Data(contentsOf: cacheFile) {
+            return cached
+        }
+
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: false,
+            kCGImageSourceThumbnailMaxPixelSize: targetMaxSide
+        ]
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        let outData = NSMutableData()
+        let uti = (ext == "jpg" || ext == "jpeg") ? UTType.jpeg.identifier : UTType.png.identifier
+        guard let dest = CGImageDestinationCreateWithData(outData, uti as CFString, 1, nil) else {
+            return nil
+        }
+        let destProps: [CFString: Any] = (ext == "jpg" || ext == "jpeg") ? [kCGImageDestinationLossyCompressionQuality: 0.85] : [:]
+        CGImageDestinationAddImage(dest, thumbnail, destProps as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+
+        let result = outData as Data
+        if let cacheDir, let cacheFile {
+            try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            try? result.write(to: cacheFile, options: .atomic)
+        }
+        GameLogManager.shared.log("[原生降采样] \(relativePath) (\(width)x\(height) -> \(thumbnail.width)x\(thumbnail.height))", level: .info)
+        return result
     }
 
     private func mimeType(for ext: String) -> String {

@@ -1160,6 +1160,9 @@
                     const result = original.apply(this, args);
                     if (prev && this?.[prop] !== prev) {
                         try {
+                            if (prev.__emuAudioId) {
+                                prev.destroy?.();
+                            }
                             prev._buffer = null;
                             prev._data = null;
                             if (Array.isArray(prev._loadListeners)) prev._loadListeners.length = 0;
@@ -1188,6 +1191,202 @@
         }
     }
 
+    // MARK: - 原生流式音频代理（将 BGM / BGS / ME / Voice 彻底移出 WebKit，WebContent 音频内存归零）
+    let nativeAudioSeq = 0;
+    const nativeAudioMap = new Map();
+    function postNativeAudio(msg) {
+        try { window.webkit?.messageHandlers?.emuAudio?.postMessage(msg); } catch (_) {}
+    }
+    function shouldUseNativeAudio(url) {
+        if (window.__emuNativeAudioEnabled === false) return false;
+        if (!window.webkit?.messageHandlers?.emuAudio) return false;
+        if (typeof url !== 'string' || !url) return false;
+        const lower = url.toLowerCase();
+        return lower.includes('/bgm/') || lower.startsWith('audio/bgm/') ||
+               lower.includes('/bgs/') || lower.startsWith('audio/bgs/') ||
+               lower.includes('/me/') || lower.startsWith('audio/me/') ||
+               lower.includes('/voice/') || lower.startsWith('audio/voice/');
+    }
+    window.__emuNativeAudioEvent = (id, event, payload = {}) => {
+        const wa = nativeAudioMap.get(id);
+        if (!wa) return;
+        if (event === 'ready') {
+            wa._emuReady = true;
+            wa._emuError = false;
+            wa._emuDuration = Number(payload.duration) || 0;
+            wa._totalTime = wa._emuDuration;
+            wa._loopStart = Number(payload.loopStart) || 0;
+            wa._loopLength = Number(payload.loopLength) || 0;
+            wa._sampleRate = Number(payload.sampleRate) || 44100;
+            try { wa._callLoadListeners?.(); } catch (_) {}
+            if (wa._emuPendingPlay) {
+                const req = wa._emuPendingPlay;
+                wa._emuPendingPlay = null;
+                wa._emuStartTime = Date.now();
+                wa._emuStartOffset = req.offset;
+                wa._emuLoop = req.loop;
+                wa._emuPlaying = true;
+                postNativeAudio({
+                    action: 'play', id, loop: req.loop, offset: req.offset,
+                    volume: typeof wa._volume === 'number' ? wa._volume : 1,
+                    pitch: typeof wa._pitch === 'number' ? wa._pitch : 1,
+                    pan: typeof wa._pan === 'number' ? wa._pan : 0
+                });
+            }
+        } else if (event === 'ended') {
+            wa._emuPlaying = false;
+            if (Array.isArray(wa._stopListeners)) {
+                while (wa._stopListeners.length > 0) {
+                    const fn = wa._stopListeners.shift();
+                    try { fn?.(); } catch (_) {}
+                }
+            }
+        } else if (event === 'error') {
+            wa._emuError = true;
+            wa._emuPlaying = false;
+            log('warning', '[原生音频] ' + (payload.message || ('加载失败: ' + wa._url)));
+        }
+    };
+
+    function installNativeAudio() {
+        const proto = window.WebAudio?.prototype;
+        if (!proto || proto.__emuNativeAudioInstalled || !window.webkit?.messageHandlers?.emuAudio) return;
+        proto.__emuNativeAudioInstalled = true;
+
+        wrap(proto, 'initialize', original => function (url) {
+            if (!shouldUseNativeAudio(url)) {
+                return original.call(this, url);
+            }
+            this.clear?.();
+            this._url = url;
+            this._volume = 1;
+            this._pitch = 1;
+            this._pan = 0;
+            this._loadListeners = [];
+            this._stopListeners = [];
+            this._hasError = false;
+            this._autoPlay = false;
+            this._emuReady = false;
+            this._emuPlaying = false;
+            this._emuError = false;
+            this._emuDuration = 0;
+            this._emuStartTime = 0;
+            this._emuStartOffset = 0;
+            this._emuLoop = false;
+            this._emuPendingPlay = null;
+            const id = ++nativeAudioSeq;
+            this.__emuAudioId = id;
+            nativeAudioMap.set(id, this);
+            postNativeAudio({action: 'load', id, url});
+        });
+
+        wrap(proto, 'isReady', original => function () {
+            if (this.__emuAudioId) return !!this._emuReady;
+            return original.call(this);
+        });
+        wrap(proto, 'isError', original => function () {
+            if (this.__emuAudioId) return !!this._emuError;
+            return original.call(this);
+        });
+        wrap(proto, 'isPlaying', original => function () {
+            if (this.__emuAudioId) return !!this._emuPlaying;
+            return original.call(this);
+        });
+        wrap(proto, 'play', original => function (loop, offset) {
+            if (!this.__emuAudioId) return original.call(this, loop, offset);
+            const pos = Number(offset) || 0;
+            const shouldLoop = !!loop;
+            this._emuLoop = shouldLoop;
+            this._emuStartOffset = pos;
+            this._emuPlaying = true;
+            if (!this._emuReady) {
+                this._emuPendingPlay = {loop: shouldLoop, offset: pos};
+                return;
+            }
+            this._emuPendingPlay = null;
+            this._emuStartTime = Date.now();
+            postNativeAudio({
+                action: 'play', id: this.__emuAudioId, loop: shouldLoop, offset: pos,
+                volume: typeof this._volume === 'number' ? this._volume : 1,
+                pitch: typeof this._pitch === 'number' ? this._pitch : 1,
+                pan: typeof this._pan === 'number' ? this._pan : 0
+            });
+        });
+        wrap(proto, 'stop', original => function () {
+            if (!this.__emuAudioId) return original.call(this);
+            this._emuPendingPlay = null;
+            this._emuPlaying = false;
+            postNativeAudio({action: 'stop', id: this.__emuAudioId});
+            if (Array.isArray(this._stopListeners)) {
+                while (this._stopListeners.length > 0) {
+                    const fn = this._stopListeners.shift();
+                    try { fn?.(); } catch (_) {}
+                }
+            }
+        });
+        wrap(proto, 'destroy', original => function () {
+            if (!this.__emuAudioId) return original ? original.call(this) : undefined;
+            const id = this.__emuAudioId;
+            this._emuPendingPlay = null;
+            this._emuPlaying = false;
+            nativeAudioMap.delete(id);
+            postNativeAudio({action: 'destroy', id});
+        });
+        if (typeof proto.destroy !== 'function') {
+            proto.destroy = function () {
+                if (!this.__emuAudioId) return;
+                const id = this.__emuAudioId;
+                this._emuPendingPlay = null;
+                this._emuPlaying = false;
+                nativeAudioMap.delete(id);
+                postNativeAudio({action: 'destroy', id});
+            };
+        }
+        wrap(proto, 'fadeIn', original => function (duration) {
+            if (!this.__emuAudioId) return original.call(this, duration);
+            postNativeAudio({action: 'fadeIn', id: this.__emuAudioId, duration: Number(duration) || 0});
+        });
+        wrap(proto, 'fadeOut', original => function (duration) {
+            if (!this.__emuAudioId) return original.call(this, duration);
+            postNativeAudio({action: 'fadeOut', id: this.__emuAudioId, duration: Number(duration) || 0});
+        });
+        wrap(proto, 'seek', original => function () {
+            if (!this.__emuAudioId) return original.call(this);
+            if (!this._emuPlaying || !this._emuStartTime) return this._emuStartOffset || 0;
+            const elapsed = ((Date.now() - this._emuStartTime) / 1000) * (this._pitch || 1);
+            let pos = (this._emuStartOffset || 0) + elapsed;
+            const loopStart = this._loopStart || 0;
+            const loopLength = this._loopLength || 0;
+            if (this._emuLoop && loopLength > 0 && pos >= loopStart + loopLength) {
+                pos = loopStart + ((pos - loopStart) % loopLength);
+            } else if (this._emuLoop && this._emuDuration > 0 && pos >= this._emuDuration) {
+                pos = pos % this._emuDuration;
+            }
+            return pos;
+        });
+
+        // 代理 volume / pitch / pan 属性 setter，实时同步给原生流式引擎
+        for (const [prop, field] of [['volume', '_volume'], ['pitch', '_pitch'], ['pan', '_pan']]) {
+            const desc = Object.getOwnPropertyDescriptor(proto, prop);
+            if (desc && desc.configurable) {
+                Object.defineProperty(proto, prop, {
+                    configurable: true,
+                    get: desc.get || function () { return this[field]; },
+                    set: function (value) {
+                        if (this.__emuAudioId) {
+                            this[field] = Number(value);
+                            postNativeAudio({action: prop, id: this.__emuAudioId, value: Number(value)});
+                            return;
+                        }
+                        if (desc.set) desc.set.call(this, value);
+                        else this[field] = value;
+                    }
+                });
+            }
+        }
+        log('info', '[原生音频] 已接管 BGM/BGS/ME 流式播放（WebKit 音频零拷贝模式）');
+    }
+
     function install() {
         wrap(window.Game_Event?.prototype, 'drill_EMS_setupMutiSwitch', original => function (...args) {
             // Legacy Drill EMS initializes only in the constructor, which JsonEx
@@ -1206,6 +1405,7 @@
         installStorage();
         installViewport();
         installMemoryOptimizer();
+        installNativeAudio();
         const manager = window.SceneManager;
         // MV's stock scheduler does not retain its RAF handle. A hidden WKWebView
         // can retain the old callback, then resume() adds a second endless loop.

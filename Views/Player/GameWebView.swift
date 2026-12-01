@@ -161,6 +161,7 @@ struct GameWebView: UIViewRepresentable {
         configuration.userContentController.addUserScript(unlockScript)
         
         configuration.userContentController.add(context.coordinator, name: "emuLog")
+        configuration.userContentController.add(context.coordinator, name: "emuAudio")
         
         let webView = GameViewportWebView(frame: .zero, configuration: configuration)
         webView.backgroundColor = .black
@@ -206,6 +207,9 @@ struct GameWebView: UIViewRepresentable {
         uiView.stopLoading()
         uiView.navigationDelegate = nil
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "emuLog")
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "emuAudio")
+        NativeAudioEngine.shared.stopAll()
+        NativeAudioEngine.shared.onEvent = nil
     }
 
     func makeCoordinator() -> Coordinator {
@@ -229,6 +233,7 @@ struct GameWebView: UIViewRepresentable {
             let paused = !parent.isGameVisible || !active
             guard force || lastPaused != paused else { return }
             lastPaused = paused
+            NativeAudioEngine.shared.setPaused(paused)
             webView.evaluateJavaScript("window.__emuSetPaused?.(\(paused ? "true" : "false")); true") { [weak self] _, error in
                 guard let self = self, self.isActive else { return }
                 if let error = error {
@@ -258,6 +263,13 @@ struct GameWebView: UIViewRepresentable {
             // 每 5 秒把整机可用内存喂给页面，供 JS 内存管家分档参考。
             freeMemoryTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
                 self?.reportFreeMemory()
+            }
+            NativeAudioEngine.shared.onEvent = { [weak self] id, event, payload in
+                guard let self, self.isActive, let webView = self.webView else { return }
+                if let data = try? JSONSerialization.data(withJSONObject: payload),
+                   let json = String(data: data, encoding: .utf8) {
+                    webView.evaluateJavaScript("window.__emuNativeAudioEvent?.(\(id), \(String(reflecting: event)), \(json));", completionHandler: nil)
+                }
             }
         }
         
@@ -296,6 +308,10 @@ struct GameWebView: UIViewRepresentable {
         
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard isActive else { return }
+            if message.name == "emuAudio", let dict = message.body as? [String: Any] {
+                NativeAudioEngine.shared.handleMessage(dict)
+                return
+            }
             if message.name == "emuLog", let dict = message.body as? [String: Any] {
                 let levelStr = dict["level"] as? String ?? "info"
                 let msg = dict["message"] as? String ?? ""
@@ -350,6 +366,7 @@ struct GameWebView: UIViewRepresentable {
             navigationGeneration += 1
             let generation = navigationGeneration
             hideWorkItem?.cancel()
+            NativeAudioEngine.shared.stopAll()
             GameLogManager.shared.isGameReady = false
             GameLogManager.shared.isVisible = true
             let prepareSnapshot = { [weak self, weak webView] in
@@ -409,6 +426,7 @@ struct GameWebView: UIViewRepresentable {
             guard isActive else { return }
             hideWorkItem?.cancel()
             lastPaused = nil
+            NativeAudioEngine.shared.stopAll()
             parent.processTerminated = true
             GameLogManager.shared.isVisible = true
             GameLogManager.shared.isGameReady = false

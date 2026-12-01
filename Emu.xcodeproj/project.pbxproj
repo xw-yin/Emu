@@ -30,6 +30,9 @@
 		FC6FAED3DA58EDAFAE21AA87 /* Game.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD4B23AB27467A48751F45A5 /* Game.swift */; };
         A01000000000000000000006 /* ScreenAwakeController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01000000000000000000007 /* ScreenAwakeController.swift */; };
         A01000000000000000000008 /* MemoryDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01000000000000000000009 /* MemoryDiagnostics.swift */; };
+        A01000000000000000000010 /* stb_vorbis.c in Sources */ = {isa = PBXBuildFile; fileRef = A01000000000000000000013 /* stb_vorbis.c */; settings = {COMPILER_FLAGS = "-w"; }; };
+        A01000000000000000000011 /* OggStreamDecoder.c in Sources */ = {isa = PBXBuildFile; fileRef = A01000000000000000000014 /* OggStreamDecoder.c */; };
+        A01000000000000000000012 /* NativeAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A01000000000000000000016 /* NativeAudioEngine.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -37,6 +40,11 @@
         A01000000000000000000004 /* EmuScriptAssets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmuScriptAssets.swift; sourceTree = "<group>"; };
         A01000000000000000000007 /* ScreenAwakeController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenAwakeController.swift; sourceTree = "<group>"; };
         A01000000000000000000009 /* MemoryDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryDiagnostics.swift; sourceTree = "<group>"; };
+        A01000000000000000000013 /* stb_vorbis.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = Audio/stb_vorbis.c; sourceTree = "<group>"; };
+        A01000000000000000000014 /* OggStreamDecoder.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = Audio/OggStreamDecoder.c; sourceTree = "<group>"; };
+        A01000000000000000000015 /* OggStreamDecoder.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = Audio/OggStreamDecoder.h; sourceTree = "<group>"; };
+        A01000000000000000000016 /* NativeAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Audio/NativeAudioEngine.swift; sourceTree = "<group>"; };
+        A01000000000000000000017 /* Emu-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Emu-Bridging-Header.h"; sourceTree = "<group>"; };
         A01000000000000000000005 /* Emu.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Emu.entitlements; sourceTree = "<group>"; };
 		02C87D94B34BC5FEB00E41D6 /* KeyMappingEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyMappingEditorSheet.swift; sourceTree = "<group>"; };
 		096225C309A36E7F1D052E84 /* KeyMapping.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyMapping.swift; sourceTree = "<group>"; };
@@ -123,6 +131,7 @@
 			isa = PBXGroup;
 			children = (
 				A01000000000000000000005 /* Emu.entitlements */,
+				A01000000000000000000017 /* Emu-Bridging-Header.h */,
 				DA98A584AA72D038459413A0 /* Assets.xcassets */,
 				C169FB50FC90D33A6392076A /* EmuApp.swift */,
 				69C342F9D96A074675DE40DE /* Models */,
@@ -139,6 +148,10 @@
                 A01000000000000000000004 /* EmuScriptAssets.swift */,
                 A01000000000000000000007 /* ScreenAwakeController.swift */,
                 A01000000000000000000009 /* MemoryDiagnostics.swift */,
+                A01000000000000000000013 /* stb_vorbis.c */,
+                A01000000000000000000014 /* OggStreamDecoder.c */,
+                A01000000000000000000015 /* OggStreamDecoder.h */,
+                A01000000000000000000016 /* NativeAudioEngine.swift */,
 				7F19468944925D4EB23166F1 /* GameLibraryManager.swift */,
 				667C1E3DE23EFEFA61376EFF /* GameLogManager.swift */,
 				26736BE0DE2061E77005ABF0 /* HapticManager.swift */,
@@ -245,6 +258,9 @@
 				E357AC7D09FE292A0178567F /* VirtualControllerOverlay.swift in Sources */,
 				A01000000000000000000006 /* ScreenAwakeController.swift in Sources */,
 				A01000000000000000000008 /* MemoryDiagnostics.swift in Sources */,
+				A01000000000000000000010 /* stb_vorbis.c in Sources */,
+				A01000000000000000000011 /* OggStreamDecoder.c in Sources */,
+				A01000000000000000000012 /* NativeAudioEngine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -320,6 +336,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Emu.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				SWIFT_OBJC_BRIDGING_HEADER = "Emu-Bridging-Header.h";
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;
@@ -346,6 +363,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Emu.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
+				SWIFT_OBJC_BRIDGING_HEADER = "Emu-Bridging-Header.h";
 				CURRENT_PROJECT_VERSION = 1;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace = YES;

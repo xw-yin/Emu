@@ -203,6 +203,67 @@ test('memory governor clamps WebContent limits, revokes async Decrypter blobs, a
     assert.equal(env.ctx.AudioManager._seBuffers.length, 1);
 });
 
+test('native audio proxy offloads BGM/BGS/ME to native engine while keeping short SE in WebAudio', () => {
+    const env = environment();
+    const audioMessages = [];
+    env.ctx.webkit.messageHandlers.emuAudio = {postMessage: msg => audioMessages.push(msg)};
+    let webAudioLoads = 0;
+    function WebAudio(url) { this.initialize(url); }
+    WebAudio.prototype = {
+        initialize(url) { this._url = url; this._volume = 1; this._pitch = 1; this._pan = 0; this._loadListeners = []; this._stopListeners = []; this._load(url); },
+        _load() { webAudioLoads++; },
+        _callLoadListeners() { while (this._loadListeners.length) this._loadListeners.shift()(); },
+        clear() {},
+        isReady() { return true; },
+        isError() { return false; },
+        isPlaying() { return false; },
+        play() {},
+        stop() {},
+        fadeIn() {},
+        fadeOut() {},
+        seek() { return 0; },
+        get volume() { return this._volume; },
+        set volume(v) { this._volume = v; },
+        get pitch() { return this._pitch; },
+        set pitch(v) { this._pitch = v; },
+        get pan() { return this._pan; },
+        set pan(v) { this._pan = v; }
+    };
+    env.ctx.WebAudio = WebAudio;
+    env.ctx.__emuInstallRuntime();
+
+    // BGM -> routed to native engine, zero WebAudio _load
+    const bgm = new env.ctx.WebAudio('audio/bgm/Theme1.ogg');
+    assert.equal(webAudioLoads, 0);
+    assert.equal(bgm.isReady(), false);
+    assert.equal(audioMessages[0].action, 'load');
+    assert.equal(audioMessages[0].url, 'audio/bgm/Theme1.ogg');
+    let loadFired = 0;
+    bgm._loadListeners.push(() => loadFired++);
+    bgm.play(true, 1.5);
+    assert.equal(bgm.isPlaying(), true);
+    // Native ready triggers load listener and pending play
+    env.ctx.__emuNativeAudioEvent(audioMessages[0].id, 'ready', {duration: 180, sampleRate: 44100, loopStart: 10, loopLength: 160});
+    assert.equal(bgm.isReady(), true);
+    assert.equal(loadFired, 1);
+    assert.equal(audioMessages[1].action, 'play');
+    assert.equal(audioMessages[1].loop, true);
+    assert.equal(audioMessages[1].offset, 1.5);
+    bgm.volume = 0.6;
+    assert.equal(audioMessages[2].action, 'volume');
+    assert.equal(audioMessages[2].value, 0.6);
+    bgm.fadeOut(2);
+    assert.equal(audioMessages[3].action, 'fadeOut');
+    assert.equal(audioMessages[3].duration, 2);
+    bgm.destroy();
+    assert.equal(audioMessages[4].action, 'destroy');
+
+    // Short SE -> stays in WebAudio
+    const se = new env.ctx.WebAudio('audio/se/Cursor1.ogg');
+    assert.equal(webAudioLoads, 1);
+    assert.equal(se.__emuAudioId, undefined);
+});
+
 test('legacy Drill EMS restores missing save fields and first-page locks without resetting existing state', () => {
     const env = environment();
     env.ctx.Game_Event = function () {};
