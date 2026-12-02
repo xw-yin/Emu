@@ -782,6 +782,9 @@
 
     window.__emuMemoryDiag = () => {
         const groups = new Map(), seen = new Set(), reservedBitmaps = new Set();
+        // 图片缓存里的 Bitmap 背后那张 GPU 纹理：后面扫 PIXI 纹理缓存时
+        // 见到同一张就跳过，只计插件自建、不在 ImageManager 里的那部分。
+        const imageBaseTextures = new Set();
         let count = 0, pending = 0, reserved = 0, pixels = 0;
         const add = (key, bitmap, reservation) => {
             if (bitmap && reservation && !reservedBitmaps.has(bitmap)) {
@@ -794,6 +797,10 @@
             if (bitmap.isReady && !bitmap.isReady()) pending++;
             const size = (bitmap.width || 0) * (bitmap.height || 0) * 4;
             pixels += size;
+            try {
+                const base = bitmap.__baseTexture || bitmap._baseTexture;
+                if (base) imageBaseTextures.add(base);
+            } catch (_) {}
             const folder = String(key).split('/').slice(0, -1).join('/') || '(其他)';
             const group = groups.get(folder) || {folder, count: 0, bytes: 0};
             group.count++; group.bytes += size;
@@ -805,6 +812,8 @@
         for (const [key, bitmap] of Object.entries(window.ImageManager?._cache || {})) {
             if (typeof bitmap?.isReady === 'function') add(key, bitmap, false);
         }
+        // 上游新增：画布 backing store 与 PIXI 托管纹理数（只计数，不计入代理占用；
+        // 主画布是渲染目标、大小基本固定，真正能涨的是视频帧与插件自建纹理）。
         let canvasCount = 0, canvasPixels = 0;
         try {
             if (typeof document?.querySelectorAll === 'function') {
@@ -814,13 +823,53 @@
             }
         } catch (_) {}
         const managedTextures = window.Graphics?._renderer?.textureGC?._managedTextures?.length ?? null;
+        // 盲区 1：<video> 解码帧。烟花若是视频播的，这里才看得见；
+        // videoWidth/Height 是解码后尺寸，一帧按 w*h*4 估算。
+        let videoCount = 0, videoPlaying = 0, videoPixels = 0;
+        const videos = [];
+        try {
+            for (const v of document.querySelectorAll?.('video') || []) {
+                videoCount++;
+                if (!v.paused) videoPlaying++;
+                const w = Number(v.videoWidth) || 0, h = Number(v.videoHeight) || 0;
+                videoPixels += w * h * 4;
+                videos.push({paused: !!v.paused, w, h});
+            }
+        } catch (_) {}
+        // 盲区 2：插件自建的 GPU 纹理（粒子特效、插件自绘贴图等）。
+        // 只读扫描 PIXI 的纹理缓存，凡已在图片缓存里出现过的 BaseTexture
+        // 都跳过，避免同一张纹理在图片和 GPU 两头重复计；扫不到的 API
+        // 就按 0 计，绝不抛错——诊断每 2 秒会被管家调一次。
+        let gpuExtraCount = 0, gpuExtraPixels = 0;
+        try {
+            const pixiUtils = window.PIXI?.utils;
+            const bases = [];
+            for (const tex of Object.values(pixiUtils?.TextureCache || {})) {
+                if (tex?.baseTexture) bases.push(tex.baseTexture);
+            }
+            for (const base of Object.values(pixiUtils?.BaseTextureCache || {})) {
+                if (base) bases.push(base);
+            }
+            const seenBase = new Set();
+            for (const base of bases) {
+                if (!base || seenBase.has(base) || imageBaseTextures.has(base)) continue;
+                seenBase.add(base);
+                gpuExtraCount++;
+                gpuExtraPixels += (Number(base.width) || 0) * (Number(base.height) || 0) * 4;
+            }
+        } catch (_) {}
+        const videoMiB = Math.round(videoPixels / 1048576);
+        const gpuExtraMiB = Math.round(gpuExtraPixels / 1048576);
         return {scene: window.SceneManager?._scene?.constructor?.name || '未知',
             cachedImages: count, pending, reserved, pixelMiB: Math.round(pixels / 1048576),
             audioMiB: Math.round(audioMiB()),
             managedTextures,
             canvasCount,
             canvasPixelMiB: Math.round(canvasPixels / 1048576),
-            scope: '仅图片缓存与代理估算；不含插件私有引用和GPU副本，不代表进程总内存',
+            videoCount, videoPlaying, videoMiB, videos,
+            gpuExtraTextures: gpuExtraCount, gpuExtraMiB,
+            totalProxyMiB: Math.round((pixels + videoPixels + gpuExtraPixels) / 1048576),
+            scope: '图片缓存 + 视频帧 + 插件自建 GPU 纹理 + 画布；仍不含插件私有 CPU 引用和真实进程总内存',
             topFolders: [...groups.values()].sort((a, b) => b.bytes - a.bytes || b.count - a.count)
                 .slice(0, 8).map(g => ({folder: g.folder, count: g.count, pixelMiB: Math.round(g.bytes / 1048576)}))};
     };
@@ -980,9 +1029,14 @@
         let diag = null;
         try { diag = window.__emuMemoryDiag(); } catch (_) { return null; }
         if (!diag) return null;
+        // 代理占用 = 图片缓存 + 视频帧 + 插件自建 GPU 纹理 + 音频 PCM。
+        // 之前只算了图片 + 音频，烟花若是视频或插件粒子，管家全程绿档
+        // 也看不见它——这就是 12 月 1 日复盘的那个盲区。
         const imageMiB = diag.pixelMiB || 0;
+        const videoMiB = diag.videoMiB || 0;
+        const gpuMiB = diag.gpuExtraMiB || 0;
         const audio = audioMiB();
-        const total = imageMiB + audio;
+        const total = imageMiB + videoMiB + gpuMiB + audio;
         // 注意：com.apple.developer.kernel.increased-memory-limit 仅对主 App 进程生效，
         // iOS WebKit WebContent 子进程仍有独立 Jetsam 上限，因此不可按主进程权限盲目翻倍阈值。
         // ImageCache.limit 单位为像素数（每像素 RGBA 4 字节，含 GPU 副本约 8 字节）。
@@ -1000,7 +1054,8 @@
                 trimReuseImagePool(8);
             } catch (_) {}
         };
-        const usage = '代理占用 ~' + Math.round(total) + 'MB（图片 ~' + Math.round(imageMiB) + 'MB，音频 ~' + Math.round(audio) + 'MB' +
+        const usage = '代理占用 ~' + Math.round(total) + 'MB（图片 ~' + Math.round(imageMiB) + 'MB，视频 ~' +
+            Math.round(videoMiB) + 'MB，插件 GPU 纹理 ~' + Math.round(gpuMiB) + 'MB，音频 ~' + Math.round(audio) + 'MB' +
             (freeMiB !== null ? '，宿主可用 ' + Math.round(freeMiB) + 'MB' : '') + '）';
         if (total < yellowAt && !freeLow) {
             // 回到绿档就把缓存上限恢复到安全档位（12M 像素 ≈ 48MB CPU）：
@@ -1011,7 +1066,7 @@
                     window.ImageCache.limit = defaultPixels;
                 }
             } catch (_) {}
-            return {tier: 'green', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
+            return {tier: 'green', imageMiB: Math.round(imageMiB), videoMiB: Math.round(videoMiB), gpuMiB: Math.round(gpuMiB), audioMiB: Math.round(audio), freeMiB};
         }
         if (total < redAt && !freeLow) {
             // 注意：这里不调 purgeTransientImages——避免中途清掉当前地图正在用的 tileset/parallax。
@@ -1019,7 +1074,7 @@
             tightenCache(8);
             try { window.stbvorbis?.terminateIdle?.(); } catch (_) {}
             log('warning', '[内存管家] 黄档：' + usage + '，已收紧缓存上限');
-            return {tier: 'yellow', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
+            return {tier: 'yellow', imageMiB: Math.round(imageMiB), videoMiB: Math.round(videoMiB), gpuMiB: Math.round(gpuMiB), audioMiB: Math.round(audio), freeMiB};
         }
         // 红档：释放闲置音频 + 回收空闲 WASM Worker + 收紧至 4M 像素 + 触发 PIXI Texture GC。
         const releasedAudio = releaseIdleAudioBuffers();
@@ -1028,17 +1083,19 @@
         try { window.Graphics?._renderer?.textureGC?.run?.(); } catch (_) {}
         let after = null;
         try { after = window.__emuMemoryDiag(); } catch (_) {}
-        const afterTotal = after ? (after.pixelMiB || 0) + audioMiB() : null;
+        const afterTotal = after ? (after.totalProxyMiB || 0) + audioMiB() : null;
         if (afterTotal !== null && afterTotal >= redAt) {
             // 钉住了（场景/插件强引用），10 秒内不再动作，只记日志写明大头。
             governorBackoffUntil = now + 10000;
             const pinned = (after.topFolders || []).slice(0, 3)
                 .map(f => f.folder + ' ~' + f.pixelMiB + 'MB').join('、');
-            log('warning', '[内存管家] 红档：清理后代理占用仍 ~' + Math.round(afterTotal) + 'MB，10 秒内不再动作；钉住的大头：' + (pinned || '未知'));
+            const pinnedExtra = '视频 ~' + (after.videoMiB || 0) + 'MB（' + (after.videoPlaying || 0) + ' 个在播）' +
+                '、插件 GPU 纹理 ~' + (after.gpuExtraMiB || 0) + 'MB（' + (after.gpuExtraTextures || 0) + ' 张）';
+            log('warning', '[内存管家] 红档：清理后代理占用仍 ~' + Math.round(afterTotal) + 'MB，10 秒内不再动作；钉住的大头：' + (pinned || '未知') + '；' + pinnedExtra);
         } else {
             log('warning', '[内存管家] 红档：' + usage + '，已放掉 ' + releasedAudio + ' 个闲置音频 buffer 并收紧缓存上限');
         }
-        return {tier: 'red', imageMiB: Math.round(imageMiB), audioMiB: Math.round(audio), freeMiB};
+        return {tier: 'red', imageMiB: Math.round(imageMiB), videoMiB: Math.round(videoMiB), gpuMiB: Math.round(gpuMiB), audioMiB: Math.round(audio), freeMiB};
     }
     window.__emuMemoryGovernor = (force = false) => memoryGovernor(force);
 
