@@ -75,7 +75,8 @@ struct GameWebView: UIViewRepresentable {
             }
             
             // 3. AudioContext decodeAudioData 智能分流解码：
-            // 对于 OGG 文件直接使用 stbvorbis 软解（避免 iOS 原生 decode 导致 buffer 剥离损坏或静音报红崩溃）
+            // 对于 OGG 文件直接使用 stbvorbis 软解，并通过串行队列排队解码，防止同一帧并发多段语音/SE 叠加撑爆 WASM 堆
+            let oggDecodeQueue = Promise.resolve();
             const AudioCtx = window.AudioContext || window.webkitAudioContext;
             if (AudioCtx && AudioCtx.prototype) {
                 const origDecode = AudioCtx.prototype.decodeAudioData;
@@ -108,9 +109,8 @@ struct GameWebView: UIViewRepresentable {
                             try {
                                 // 保留 slice 副本：worker 用 transfer 发走入参并 detach，
                                 // 传原始 buffer 会导致调用方手里的 buffer 被剥离（曾因此出过损坏/静音问题）。
-                                // 副本只是解码瞬间的 2x 峰值、transfer 后即释放，非 jetsam 主因，不省这笔。
                                 const copy = buffer.slice(0);
-                                Promise.resolve(window.stbvorbis.decode(copy)).then(result => {
+                                const runDecode = () => Promise.resolve(window.stbvorbis.decode(copy)).then(result => {
                                     if (settled) {
                                         if (result && Array.isArray(result.data)) result.data.length = 0;
                                         return;
@@ -124,6 +124,7 @@ struct GameWebView: UIViewRepresentable {
                                     result.data.length = 0;
                                     complete(audioBuf);
                                 }).catch(fallbackSilent);
+                                oggDecodeQueue = oggDecodeQueue.then(runDecode, runDecode);
                             } catch (err) { fallbackSilent(err); }
                             return;
                         }
@@ -226,11 +227,14 @@ struct GameWebView: UIViewRepresentable {
         private var navigationGeneration = 0
         private var lastPaused: Bool?
         private var freeMemoryTimer: Timer?
+        private var memoryWarningCount = 0
+        private var lastMemoryWarningAt: Date?
 
         func syncPlayback(force: Bool = false) {
             guard isActive, !parent.processTerminated, let webView = webView else { return }
+            let hasWindow = webView.window != nil
             let active = webView.window?.windowScene?.activationState == .foregroundActive
-            let paused = !parent.isGameVisible || !active
+            let paused = !parent.isGameVisible || (hasWindow && !active)
             guard force || lastPaused != paused else { return }
             lastPaused = paused
             NativeAudioEngine.shared.setPaused(paused)
@@ -285,6 +289,8 @@ struct GameWebView: UIViewRepresentable {
         
         @objc private func handleMemoryWarning() {
             guard isActive else { return }
+            memoryWarningCount += 1
+            lastMemoryWarningAt = Date()
             URLCache.shared.removeAllCachedResponses()
             GameLogManager.shared.log("收到系统内存警告，正在请求缓存清理及占用诊断", level: .warning)
             webView?.evaluateJavaScript("window.stbvorbis?.terminateIdle?.(); window.__emuPurgeMemory?.(true)") { _, error in
@@ -428,9 +434,13 @@ struct GameWebView: UIViewRepresentable {
             lastPaused = nil
             NativeAudioEngine.shared.stopAll()
             parent.processTerminated = true
-            GameLogManager.shared.isVisible = true
             GameLogManager.shared.isGameReady = false
-            GameLogManager.shared.log("WebKit 游戏进程已终止，已停止自动重载。此回调不提供终止原因；请结合此前的内存警告排查。未保存进度无法从已终止的进程恢复。", level: .error)
+            let report = MemoryDiagnostics.shared.generateReport()
+            GameLogManager.shared.recordWebKitTermination(
+                memoryWarningCount: memoryWarningCount,
+                lastMemoryWarningAt: lastMemoryWarningAt,
+                memoryLine: report.formattedLogString
+            )
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

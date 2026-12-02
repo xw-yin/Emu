@@ -12,6 +12,8 @@ struct GamePlayerView: View {
     @State private var awakeOwner = UUID()
     @State private var isClosing = false
     @State private var processTerminated = false
+    @State private var showTerminationAlert = false
+    @State private var copiedCrashSummary = false
     @AppStorage("showPerformanceMonitor") private var showPerformanceMonitor = false
     
     @State private var webView: WKWebView? = nil
@@ -76,6 +78,61 @@ struct GamePlayerView: View {
                     .padding(.trailing, 16)
             }
             GameLogConsoleOverlay()
+
+            // 当进程已终止且用户选择先查看日志时，在顶部保留轻量恢复横幅
+            if processTerminated && !showTerminationAlert && isPresented {
+                VStack {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.yellow)
+                        Text("WebKit 进程已中断")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                        Spacer()
+                        Button(copiedCrashSummary ? "已复制" : "复制诊断") {
+                            let text = GameLogManager.shared.lastCrashSummary ?? "无崩溃摘要"
+                            UIPasteboard.general.string = text
+                            copiedCrashSummary = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedCrashSummary = false }
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.cyan)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Capsule())
+
+                        Button("重启") {
+                            processTerminated = false
+                            showTerminationAlert = false
+                            GameLogManager.shared.log("用户选择重新启动游戏；请从游戏菜单读取已保存进度", level: .info)
+                            webView?.reload()
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.cyan)
+                        .clipShape(Capsule())
+
+                        Button("退出") { onDismiss() }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Capsule())
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.82))
+                    .clipShape(Capsule())
+                    .overlay { Capsule().stroke(Color.yellow.opacity(0.5), lineWidth: 1) }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    Spacer()
+                }
+            }
         }
         .onAppear {
             if !hasLaunched { hasLaunched = true; launchGame() }
@@ -98,17 +155,28 @@ struct GamePlayerView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             ScreenAwakeController.shared.refresh()
         }
-        .alert("游戏运行已中断", isPresented: Binding(
-            get: { processTerminated && isPresented }, set: { _ in }
-        )) {
+        .onChange(of: processTerminated) { terminated in
+            if terminated && isPresented {
+                showTerminationAlert = true
+            }
+        }
+        .alert("游戏运行已中断", isPresented: $showTerminationAlert) {
+            Button("查看崩溃日志") {
+                showTerminationAlert = false
+                GameLogManager.shared.openConsole()
+            }
             Button("重新启动游戏") {
                 processTerminated = false
+                showTerminationAlert = false
                 GameLogManager.shared.log("用户选择重新启动游戏；请从游戏菜单读取已保存进度", level: .info)
                 webView?.reload()
             }
-            Button("返回游戏库", role: .cancel) { onDismiss() }
+            Button("返回游戏库", role: .cancel) {
+                showTerminationAlert = false
+                onDismiss()
+            }
         } message: {
-            Text("WebKit 游戏进程已终止。重新启动会回到游戏入口，无法恢复未保存的进度。原有存档保留。")
+            Text(GameLogManager.shared.lastCrashSummary ?? "WebKit 游戏进程已终止。可先点“查看崩溃日志”排查最后加载的资源与内存状态。")
         }
         .statusBarHidden(isPresented)
     }

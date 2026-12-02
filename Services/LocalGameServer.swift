@@ -1172,35 +1172,72 @@ final class LocalGameServer: ObservableObject {
         return body
     }
 
+    /// 原生重新封装 RPG Maker MV/MZ 加密资源（保留原始 16 字节头并将前 16 字节异或加密）
+    private func encryptRPGMakerData(_ plain: Data, header: Data) -> Data? {
+        cacheLock.lock()
+        let key = encryptionKeyBytes
+        cacheLock.unlock()
+        guard let key, key.count == 16, header.count == 16, plain.count >= 16 else { return nil }
+        var body = plain
+        body.withUnsafeMutableBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for i in 0..<16 {
+                ptr[i] ^= key[i]
+            }
+        }
+        var out = Data(capacity: 16 + body.count)
+        out.append(header)
+        out.append(body)
+        return out
+    }
+
     /// 硬件安全大图降采样：仅对白名单独立全图目录（pictures/parallaxes/battlebacks/titles）中
-    /// 超过 2048px 的巨型贴图做 ImageIO 硬件等比缩图（封顶 1536px），绝不触碰按格子切块的 tilesets/characters/faces/system。
+    /// 超过 2048px 的巨型贴图（含明文 png/jpg/webp 与加密 rpgmvp/png_）做 ImageIO 硬件等比缩图（封顶 1536px），
+    /// 绝不触碰按格子切块的 tilesets/characters/faces/system。
     private func downscaleLargeImageIfNeeded(url: URL, relativePath: String, size: Int, modified: TimeInterval) -> Data? {
         let lowerPath = relativePath.lowercased()
         let ext = url.pathExtension.lowercased()
-        guard ["png", "jpg", "jpeg", "webp"].contains(ext) else { return nil }
+        let isEncryptedImg = ["rpgmvp", "png_"].contains(ext)
+        guard isEncryptedImg || ["png", "jpg", "jpeg", "webp"].contains(ext) else { return nil }
         let safeFolders = ["img/pictures/", "img/parallaxes/", "img/battlebacks1/", "img/battlebacks2/", "img/titles1/", "img/titles2/"]
         guard safeFolders.contains(where: { lowerPath.contains($0) }) else { return nil }
-        // 仅读取图片头部分辨率，不解码像素，耗时 <0.2ms
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = props[kCGImagePropertyPixelWidth] as? Int,
-              let height = props[kCGImagePropertyPixelHeight] as? Int else {
-            return nil
-        }
-        let maxSide = max(width, height)
-        let threshold = 2048
-        let targetMaxSide = 1536
-        guard maxSide > threshold else { return nil }
 
-        // 命中磁盘缩图缓存则直接返回
+        let targetMaxSide = 1536
+        let threshold = 2048
         let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("EmuDownscaledImages", isDirectory: true)
         let cacheKey = SHA256.hash(data: Data("\(url.path)|\(size)|\(modified)|\(targetMaxSide)".utf8))
-            .map { String(format: "%02x", $0) }.joined() + "." + (ext == "jpg" || ext == "jpeg" ? "jpg" : "png")
+            .map { String(format: "%02x", $0) }.joined() + "." + ext
         let cacheFile = cacheDir?.appendingPathComponent(cacheKey)
         if let cacheFile, let cached = try? Data(contentsOf: cacheFile) {
             return cached
         }
+
+        let source: CGImageSource
+        var encryptedHeader: Data? = nil
+        if isEncryptedImg {
+            // 仅对超过 512KB 的加密大图尝试解头检测，小图直接放行零开销
+            guard size > 512 * 1024,
+                  let raw = try? coordinatedRead(url),
+                  raw.count > 32,
+                  let decrypted = decryptRPGMakerData(raw),
+                  let src = CGImageSourceCreateWithData(decrypted as CFData, nil) else {
+                return nil
+            }
+            encryptedHeader = Data(raw.prefix(16))
+            source = src
+        } else {
+            // 仅读取图片头部分辨率，不解码像素，耗时 <0.2ms
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            source = src
+        }
+
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int else {
+            return nil
+        }
+        guard max(width, height) > threshold else { return nil }
 
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -1212,21 +1249,28 @@ final class LocalGameServer: ObservableObject {
             return nil
         }
         let outData = NSMutableData()
-        let uti = (ext == "jpg" || ext == "jpeg") ? UTType.jpeg.identifier : UTType.png.identifier
+        let isJpeg = (ext == "jpg" || ext == "jpeg")
+        let uti = isJpeg ? UTType.jpeg.identifier : UTType.png.identifier
         guard let dest = CGImageDestinationCreateWithData(outData, uti as CFString, 1, nil) else {
             return nil
         }
-        let destProps: [CFString: Any] = (ext == "jpg" || ext == "jpeg") ? [kCGImageDestinationLossyCompressionQuality: 0.85] : [:]
+        let destProps: [CFString: Any] = isJpeg ? [kCGImageDestinationLossyCompressionQuality: 0.85] : [:]
         CGImageDestinationAddImage(dest, thumbnail, destProps as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { return nil }
 
-        let result = outData as Data
+        let finalData: Data
+        if let header = encryptedHeader {
+            guard let reencrypted = encryptRPGMakerData(outData as Data, header: header) else { return nil }
+            finalData = reencrypted
+        } else {
+            finalData = outData as Data
+        }
         if let cacheDir, let cacheFile {
             try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
-            try? result.write(to: cacheFile, options: .atomic)
+            try? finalData.write(to: cacheFile, options: .atomic)
         }
         GameLogManager.shared.log("[原生降采样] \(relativePath) (\(width)x\(height) -> \(thumbnail.width)x\(thumbnail.height))", level: .info)
-        return result
+        return finalData
     }
 
     private func mimeType(for ext: String) -> String {

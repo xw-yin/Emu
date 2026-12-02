@@ -53,6 +53,7 @@ final class GameLogManager: ObservableObject {
     @Published var isVisible = true
     @Published var isGameReady = false
     @Published var isCollapsed = false
+    @Published var lastCrashSummary: String? = nil
     @Published var followsLatest = true {
         didSet { if followsLatest && !oldValue { loadLatest() } }
     }
@@ -159,6 +160,7 @@ final class GameLogManager: ObservableObject {
         isCollapsed = false
         isGameReady = false
         isVisible = true
+        lastCrashSummary = nil
     }
 
     func log(_ message: String, level: LogItem.Level = .info) {
@@ -212,6 +214,42 @@ final class GameLogManager: ObservableObject {
     }
 
     func formatTime(_ date: Date) -> String { timeFormatter.string(from: date) }
+
+    /// WebKit WebContent 进程被终止时，汇总崩溃前的最后加载资源、内存警告和诊断线索
+    func recordWebKitTermination(memoryWarningCount: Int, lastMemoryWarningAt: Date?, memoryLine: String) {
+        let recent = batch.logs.suffix(80)
+        let recentAssets = recent.filter {
+            $0.message.hasPrefix("🎨") || $0.message.hasPrefix("🎵") ||
+            $0.message.hasPrefix("📜") || $0.message.hasPrefix("📋") ||
+            $0.message.contains("开始加载地图")
+        }.suffix(5).map { "  · [\($0.level.tag)] \($0.message)" }
+
+        let recentIssues = recent.filter {
+            $0.level == .error || $0.level == .warning || $0.message.contains("[内存") || $0.message.contains("[显存")
+        }.suffix(4).map { "  · [\($0.level.tag)] \($0.message.prefix(120))" }
+
+        var lines: [String] = []
+        lines.append("可能原因：iOS WebKit 子进程因内存超限被 Jetsam 强杀（或渲染进程异常终止）")
+        if memoryWarningCount > 0 {
+            let timeStr = lastMemoryWarningAt.map { formatTime($0) } ?? "未知"
+            lines.append("系统内存警告：累计 \(memoryWarningCount) 次（最近 \(timeStr)）")
+        } else {
+            lines.append("系统内存警告：未收到（常为单帧/解码瞬间内存尖峰直接触发 Jetsam 强杀）")
+        }
+        lines.append(memoryLine)
+        if !recentAssets.isEmpty {
+            lines.append("崩溃前最后加载：\n" + recentAssets.joined(separator: "\n"))
+        }
+        if !recentIssues.isEmpty {
+            lines.append("最近警告/异常：\n" + recentIssues.joined(separator: "\n"))
+        }
+        let summary = lines.joined(separator: "\n")
+        lastCrashSummary = summary
+        log("💥 WebKit 游戏进程已终止 — 崩溃现场汇总：\n" + summary, level: .error)
+        manuallyOpened = true
+        isCollapsed = false
+        isVisible = true
+    }
 }
 
 /// Only compact offsets remain in memory; log messages live in a session file.

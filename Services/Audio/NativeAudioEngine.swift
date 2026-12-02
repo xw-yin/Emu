@@ -190,12 +190,15 @@ final class NativeAudioEngine {
         var scheduledBuffers = 0
         var reachedEOF = false
         var fadeTimer: DispatchSourceTimer?
+        var pendingFadeIn: Double?
+        let displayName: String
         
         private let chunkFrames: AVAudioFrameCount = 4096
         private let maxBufferedChunks = 3
         
-        init(id: Int, source: AudioChunkSource) {
+        init(id: Int, displayName: String, source: AudioChunkSource) {
             self.id = id
+            self.displayName = displayName
             self.source = source
         }
         
@@ -343,9 +346,11 @@ final class NativeAudioEngine {
     private func ensureEngineRunning() throws {
         let session = AVAudioSession.sharedInstance()
         if !isEngineStarted {
-            try session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
+            // 使用 .playback + .mixWithOthers：避免侧边静音键直接掐掉游戏 BGM，同时与 WebKit SE 完美混音
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try session.setActive(true)
         }
+        _ = engine.mainMixerNode
         if !engine.isRunning {
             engine.prepare()
             try engine.start()
@@ -357,29 +362,33 @@ final class NativeAudioEngine {
         guard let resolved = LocalGameServer.shared.resolveAudioAsset(relativePath: relativeURL) else {
             return nil
         }
-        let ext = resolved.url.pathExtension.lowercased()
-        if resolved.isEncrypted {
-            guard let rawData = try? Data(contentsOf: resolved.url),
-                  let decrypted = LocalGameServer.shared.decryptRPGMakerData(rawData) else {
-                return nil
+        var coordinationError: NSError?
+        var openedSource: AudioChunkSource?
+        NSFileCoordinator().coordinate(readingItemAt: resolved.url, options: [], error: &coordinationError) { readableURL in
+            let ext = readableURL.pathExtension.lowercased()
+            if resolved.isEncrypted {
+                guard let rawData = try? Data(contentsOf: readableURL),
+                      let decrypted = LocalGameServer.shared.decryptRPGMakerData(rawData) else {
+                    return
+                }
+                if self.isOggData(decrypted) {
+                    openedSource = OggChunkSource(memoryData: decrypted)
+                    return
+                }
+                let tmpExt = (ext == "rpgmvm" || ext == "m4a_") ? "m4a" : "mp3"
+                let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("emu_audio_\(UUID().uuidString).\(tmpExt)")
+                if (try? decrypted.write(to: tmpURL, options: .atomic)) != nil {
+                    openedSource = AVFileChunkSource(fileURL: tmpURL, isTemporary: true)
+                }
+                return
             }
-            if isOggData(decrypted) {
-                return OggChunkSource(memoryData: decrypted)
-            }
-            let tmpExt = (ext == "rpgmvm" || ext == "m4a_") ? "m4a" : "mp3"
-            let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("emu_audio_\(UUID().uuidString).\(tmpExt)")
-            do {
-                try decrypted.write(to: tmpURL, options: .atomic)
-                return AVFileChunkSource(fileURL: tmpURL, isTemporary: true)
-            } catch {
-                return nil
+            if ext == "ogg" {
+                openedSource = OggChunkSource(fileURL: readableURL)
+            } else {
+                openedSource = AVFileChunkSource(fileURL: readableURL)
             }
         }
-        
-        if ext == "ogg" {
-            return OggChunkSource(fileURL: resolved.url)
-        }
-        return AVFileChunkSource(fileURL: resolved.url)
+        return openedSource
     }
     
     private func isOggData(_ data: Data) -> Bool {
@@ -393,11 +402,12 @@ final class NativeAudioEngine {
             emit(id: id, event: "error", payload: ["message": "原生音频无法打开: \(relativeURL)"])
             return
         }
-        let channel = StreamChannel(id: id, source: source)
+        let channel = StreamChannel(id: id, displayName: relativeURL, source: source)
         engine.attach(channel.playerNode)
         engine.attach(channel.varispeedNode)
         engine.connect(channel.playerNode, to: channel.varispeedNode, format: source.format)
-        engine.connect(channel.varispeedNode, to: engine.mainMixerNode, format: source.format)
+        // 连到 mainMixerNode 时传 nil，让 CoreAudio 自动做采样率与单/双声道混音适配
+        engine.connect(channel.varispeedNode, to: engine.mainMixerNode, format: nil)
         channels[id] = channel
         emit(id: id, event: "ready", payload: [
             "duration": channel.durationSeconds,
@@ -438,6 +448,10 @@ final class NativeAudioEngine {
         }
         if !isHostPaused {
             channel.playerNode.play()
+            if let pendingFade = channel.pendingFadeIn {
+                channel.pendingFadeIn = nil
+                fadeChannel(id: id, toVolume: nil, fromZero: true, duration: pendingFade, stopOnFinish: false)
+            }
         } else {
             channel.isPausedByHost = true
         }
@@ -500,6 +514,13 @@ final class NativeAudioEngine {
     
     private func fadeChannel(id: Int, toVolume: Float?, fromZero: Bool, duration: Double, stopOnFinish: Bool) {
         guard let channel = channels[id] else { return }
+        // 若尚未开始播放，记录待执行的淡入，避免把 volume 提前置 0 后定时器直接退出导致永久静音
+        if !channel.isPlaying {
+            if fromZero && !stopOnFinish {
+                channel.pendingFadeIn = duration
+            }
+            return
+        }
         channel.cancelFade()
         let target = toVolume ?? channel.volume
         if duration <= 0.02 {

@@ -1199,6 +1199,18 @@
                 }
                 return result;
             });
+            // 防止光影/大图插件申请超过 4096px 的超大离屏 <canvas> 直接击穿 iOS WebKit IOSurface 硬限制
+            wrap(window.Bitmap.prototype, 'resize', original => function (width, height) {
+                const maxSide = 4096;
+                let w = width, h = height;
+                if (typeof w === 'number' && typeof h === 'number' && (w > maxSide || h > maxSide)) {
+                    const ratio = Math.min(maxSide / w, maxSide / h);
+                    w = Math.max(1, Math.floor(w * ratio));
+                    h = Math.max(1, Math.floor(h * ratio));
+                    log('warning', `[显存保护] 拦截超大离屏画布 (${width}x${height} -> ${w}x${h})，防止击穿 iOS Canvas 上限`);
+                }
+                return original.call(this, w, h);
+            });
             // 4. 修复 Decrypter 异步解密后的 ObjectURL 泄露:
             // decryptImg 内部是异步 XHR，在 onload 时才生成 blob: URL；
             // 直接在 Bitmap._onLoad / _onError 中释放，确保同步/异步解密 100% 回收。
@@ -1331,6 +1343,11 @@
                     pitch: typeof wa._pitch === 'number' ? wa._pitch : 1,
                     pan: typeof wa._pan === 'number' ? wa._pan : 0
                 });
+                if (typeof wa._emuPendingFadeIn === 'number') {
+                    const dur = wa._emuPendingFadeIn;
+                    wa._emuPendingFadeIn = null;
+                    postNativeAudio({action: 'fadeIn', id, duration: dur});
+                }
             }
         } else if (event === 'ended') {
             wa._emuPlaying = false;
@@ -1341,9 +1358,36 @@
                 }
             }
         } else if (event === 'error') {
-            wa._emuError = true;
+            log('warning', '[原生音频] ' + (payload.message || ('加载失败: ' + wa._url)) + '，正在自动回退至 WebAudio');
+            // 原生流式引擎无法打开时自动无缝降级回原版 WebAudio，确保游戏不会静音
+            const pendingPlay = wa._emuPendingPlay;
+            const pendingFade = wa._emuPendingFadeIn;
+            const origInit = wa.__emuOrigInit;
+            const url = wa._url;
+            const vol = wa._volume;
+            const pitch = wa._pitch;
+            const pan = wa._pan;
+            const listeners = Array.isArray(wa._loadListeners) ? wa._loadListeners.slice() : [];
+            nativeAudioMap.delete(id);
+            delete wa.__emuAudioId;
+            wa._emuPendingPlay = null;
+            wa._emuPendingFadeIn = null;
             wa._emuPlaying = false;
-            log('warning', '[原生音频] ' + (payload.message || ('加载失败: ' + wa._url)));
+            if (typeof origInit === 'function' && url) {
+                try {
+                    origInit.call(wa, url);
+                    wa.volume = vol;
+                    wa.pitch = pitch;
+                    wa.pan = pan;
+                    for (const fn of listeners) wa.addLoadListener?.(fn);
+                    if (pendingPlay) {
+                        wa.play(pendingPlay.loop, pendingPlay.offset);
+                        if (typeof pendingFade === 'number') wa.fadeIn?.(pendingFade);
+                    }
+                    return;
+                } catch (_) {}
+            }
+            wa._emuError = true;
         }
     };
 
@@ -1373,6 +1417,8 @@
             this._emuStartOffset = 0;
             this._emuLoop = false;
             this._emuPendingPlay = null;
+            this._emuPendingFadeIn = null;
+            this.__emuOrigInit = original;
             const id = ++nativeAudioSeq;
             this.__emuAudioId = id;
             nativeAudioMap.set(id, this);
@@ -1443,7 +1489,12 @@
         }
         wrap(proto, 'fadeIn', original => function (duration) {
             if (!this.__emuAudioId) return original.call(this, duration);
-            postNativeAudio({action: 'fadeIn', id: this.__emuAudioId, duration: Number(duration) || 0});
+            const dur = Number(duration) || 0;
+            if (!this._emuReady) {
+                this._emuPendingFadeIn = dur;
+                return;
+            }
+            postNativeAudio({action: 'fadeIn', id: this.__emuAudioId, duration: dur});
         });
         wrap(proto, 'fadeOut', original => function (duration) {
             if (!this.__emuAudioId) return original.call(this, duration);
