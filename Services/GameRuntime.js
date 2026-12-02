@@ -1797,6 +1797,7 @@
     // MARK: - 原生流式音频代理（将 BGM / BGS / ME / Voice 彻底移出 WebKit，WebContent 音频内存归零）
     let nativeAudioSeq = 0;
     const nativeAudioMap = new Map();
+    const restoringWebAudio = new WeakSet();
     function postNativeAudio(msg) {
         try { window.webkit?.messageHandlers?.emuAudio?.postMessage(msg); } catch (_) {}
     }
@@ -1878,8 +1879,9 @@
             }
         } else if (event === 'error') {
             log('warning', '[原生音频] ' + (payload.message || ('加载失败: ' + wa._url)) + '，正在自动回退至 WebAudio');
-            // 原生流式引擎无法打开时自动无缝降级回原版 WebAudio，确保游戏不会静音
-            const pendingPlay = wa._emuPendingPlay;
+            // A graph/start error can arrive after ready consumed the queued play.
+            const offset = Number.isFinite(payload.offset) ? payload.offset : wa._emuStartOffset;
+            const pendingPlay = wa._emuPendingPlay || (wa._emuPlaying ? {loop: wa._emuLoop, offset} : null);
             const pendingFade = wa._emuPendingFadeIn;
             const pendingFadeTo = wa._emuPendingFadeTo;
             const origInit = wa.__emuOrigInit;
@@ -1888,19 +1890,26 @@
             const pitch = wa._pitch;
             const pan = wa._pan;
             const listeners = Array.isArray(wa._loadListeners) ? wa._loadListeners.slice() : [];
+            const stopListeners = wa._stopListeners || [];
             nativeAudioMap.delete(id);
+            postNativeAudio({action: 'destroy', id});
             delete wa.__emuAudioId;
             wa._emuPendingPlay = null;
             wa._emuPendingFadeIn = null;
             wa._emuPendingFadeTo = null;
             wa._emuPlaying = false;
             if (typeof origInit === 'function' && url) {
+                restoringWebAudio.add(wa);
                 try {
+                    // MV's initialize -> clear -> stop would otherwise signal the end
+                    // of this sound to the game while changing playback backends.
+                    wa._stopListeners = [];
                     origInit.call(wa, url);
                     wa.volume = vol;
                     wa.pitch = pitch;
                     wa.pan = pan;
                     for (const fn of listeners) wa.addLoadListener?.(fn);
+                    for (const fn of stopListeners) wa.addStopListener?.(fn);
                     if (pendingPlay) {
                         wa.play(pendingPlay.loop, pendingPlay.offset);
                         if (pendingFadeTo && typeof wa.fadeTo_OC === 'function') {
@@ -1910,8 +1919,13 @@
                         }
                     }
                     return;
-                } catch (_) {}
+                } catch (error) {
+                    log('warning', '[原生音频] WebAudio 回退失败 ' + url + '：' + String(error));
+                } finally {
+                    restoringWebAudio.delete(wa);
+                }
             }
+            wa._hasError = true;
             wa._emuError = true;
         }
     };
@@ -1923,7 +1937,7 @@
         // 幂等重挂：像 YEP_X_CoreUpdatesOpt 等插件会在加载阶段覆写 WebAudio.prototype.initialize/volume/fadeOut，
         // 不能用一次性 boolean 锁死，每次 install() 均需对被覆写的方法重新套壳。
         wrap(proto, 'initialize', original => function (url) {
-            if (!shouldUseNativeAudio(url)) {
+            if (restoringWebAudio.has(this) || !shouldUseNativeAudio(url)) {
                 return original.call(this, url);
             }
             this.clear?.();

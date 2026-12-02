@@ -141,7 +141,7 @@ final class NativeAudioEngine {
         }
         
         init?(fileURL: URL, isTemporary: Bool = false) {
-            guard let f = try? AVAudioFile(forReading: fileURL) else {
+            guard let f = try? AVAudioFile(forReading: fileURL, commonFormat: .pcmFormatFloat32, interleaved: false) else {
                 if isTemporary { try? FileManager.default.removeItem(at: fileURL) }
                 return nil
             }
@@ -455,16 +455,30 @@ final class NativeAudioEngine {
         return data[0] == 0x4F && data[1] == 0x67 && data[2] == 0x67 && data[3] == 0x53
     }
     
-    private func ensureSEPoolReady() {
+    private func attachPlayer(_ player: AVAudioPlayerNode, through speed: AVAudioUnitVarispeed,
+                              format: AVAudioFormat) throws {
+        try configureAudioSessionIfNeeded()
+        if let reason = EmuConnectAudioChain(engine, player, speed, format) {
+            let details = "\(format.sampleRate) Hz，\(format.channelCount) 声道：\(reason)"
+            throw NSError(domain: "Emu.AudioGraph", code: 1, userInfo: [NSLocalizedDescriptionKey: details])
+        }
+    }
+
+    private func ensureSEPoolReady() throws {
         guard sePool.isEmpty else { return }
-        try? configureAudioSessionIfNeeded()
-        for _ in 0..<sePoolSize {
-            let slot = SEPoolSlot()
-            engine.attach(slot.playerNode)
-            engine.attach(slot.varispeedNode)
-            engine.connect(slot.playerNode, to: slot.varispeedNode, format: seFormat)
-            engine.connect(slot.varispeedNode, to: engine.mainMixerNode, format: nil)
-            sePool.append(slot)
+        do {
+            for _ in 0..<sePoolSize {
+                let slot = SEPoolSlot()
+                try attachPlayer(slot.playerNode, through: slot.varispeedNode, format: seFormat)
+                sePool.append(slot)
+            }
+        } catch {
+            for slot in sePool {
+                engine.detach(slot.playerNode)
+                engine.detach(slot.varispeedNode)
+            }
+            sePool.removeAll()
+            throw error
         }
     }
 
@@ -580,13 +594,13 @@ final class NativeAudioEngine {
 
     private func attachStreamChannel(id: Int, relativeURL: String, source: AudioChunkSource) {
         let channel = StreamChannel(id: id, displayName: relativeURL, source: source)
-        // 先配置 AVAudioSession 再挂载节点，避免首次 play() 切换 category 触发 ConfigurationChange 掐断引擎
-        try? configureAudioSessionIfNeeded()
-        engine.attach(channel.playerNode)
-        engine.attach(channel.varispeedNode)
-        engine.connect(channel.playerNode, to: channel.varispeedNode, format: source.format)
-        // 连到 mainMixerNode 时传 nil，让 CoreAudio 自动做采样率与单/双声道混音适配
-        engine.connect(channel.varispeedNode, to: engine.mainMixerNode, format: nil)
+        do {
+            try attachPlayer(channel.playerNode, through: channel.varispeedNode, format: source.format)
+        } catch {
+            source.close()
+            emit(id: id, event: "error", payload: ["message": "音频连接失败 \(relativeURL)：\(error.localizedDescription)"])
+            return
+        }
         channels[id] = channel
         emit(id: id, event: "ready", payload: [
             "duration": channel.durationSeconds,
@@ -650,11 +664,11 @@ final class NativeAudioEngine {
     
     private func playSEChannel(_ se: SEChannel, loop: Bool, volume: Float?, pitch: Float?, pan: Float?) {
         guard !isHostPaused else { return }
-        ensureSEPoolReady()
         do {
+            try ensureSEPoolReady()
             try ensureEngineRunning()
         } catch {
-            emit(id: se.id, event: "error", payload: ["message": "音频引擎启动失败: \(error.localizedDescription)"])
+            emit(id: se.id, event: "error", payload: ["message": "音效启动失败 \(se.displayName)：\(error.localizedDescription)"])
             return
         }
         if let volume { se.volume = max(0, min(1, volume)) }
@@ -872,6 +886,24 @@ final class NativeAudioEngine {
         timer.resume()
     }
     
+    private func restartEngineForActiveStreams() -> Bool {
+        guard !channels.isEmpty else { return false }
+        do {
+            try ensureEngineRunning()
+            return true
+        } catch {
+            for channel in channels.values where channel.isPlaying {
+                let position = channel.currentPositionSeconds
+                channel.isPlaying = false
+                emit(id: channel.id, event: "error", payload: [
+                    "message": "音频恢复失败 \(channel.displayName)：\(error.localizedDescription)",
+                    "offset": position
+                ])
+            }
+            return false
+        }
+    }
+
     private func setHostPaused(_ paused: Bool) {
         guard isHostPaused != paused else { return }
         isHostPaused = paused
@@ -885,9 +917,7 @@ final class NativeAudioEngine {
             }
             if engine.isRunning { engine.pause() }
         } else {
-            if !channels.isEmpty {
-                try? ensureEngineRunning()
-            }
+            guard restartEngineForActiveStreams() else { return }
             for channel in channels.values where channel.isPlaying && channel.isPausedByHost {
                 channel.isPausedByHost = false
                 channel.playerNode.play()
@@ -907,7 +937,7 @@ final class NativeAudioEngine {
                     channel.playerNode.pause()
                 }
             } else if type == .ended && !self.isHostPaused {
-                try? self.ensureEngineRunning()
+                guard self.restartEngineForActiveStreams() else { return }
                 for channel in self.channels.values where channel.isPlaying {
                     channel.playerNode.play()
                 }
@@ -918,7 +948,7 @@ final class NativeAudioEngine {
     @objc private func handleEngineConfigChange(_ notification: Notification) {
         queue.async { [weak self] in
             guard let self, !self.isHostPaused, !self.channels.isEmpty else { return }
-            try? self.ensureEngineRunning()
+            guard self.restartEngineForActiveStreams() else { return }
             for channel in self.channels.values where channel.isPlaying && !channel.playerNode.isPlaying {
                 channel.playerNode.play()
             }

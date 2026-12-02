@@ -272,6 +272,43 @@ test('native audio proxy offloads BGM/BGS/ME/SE to native engine with isSE flag'
     assert.equal(custom.__emuAudioId, undefined);
 });
 
+test('native graph rejection hands play and listeners back to WebAudio across plugin aliases', () => {
+    const {ctx} = environment();
+    const messages = [];
+    ctx.webkit.messageHandlers.emuAudio = {postMessage: m => messages.push(m)};
+    class WebAudio {
+        constructor(url) { this.initialize(url); }
+        initialize(url) { this.stop(); this._url = url; this.webLoads = (this.webLoads || 0) + 1; this._stopListeners = []; }
+        stop() { while (this._stopListeners?.length) this._stopListeners.shift()(); }
+        play(loop, offset) { this.webPlay = [loop, offset]; }
+        addStopListener(fn) { this._stopListeners.push(fn); }
+    }
+    ctx.WebAudio = WebAudio;
+    ctx.__emuInstallRuntime();
+    const aliased = WebAudio.prototype.initialize;
+    WebAudio.prototype.initialize = function (url) { aliased.call(this, url); };
+    ctx.__emuInstallRuntime();
+    for (const stage of ['loading', 'playing', 'resuming', 'stopped']) {
+        const wa = new WebAudio('audio/bgs/mono.ogg');
+        const id = wa.__emuAudioId;
+        wa.play(true, 2.5);
+        if (stage !== 'loading') ctx.__emuNativeAudioEvent(id, 'ready', {duration: 10});
+        if (stage === 'stopped') wa.stop();
+        let stops = 0;
+        wa.addStopListener(() => stops++);
+        ctx.__emuNativeAudioEvent(id, 'error', {message: 'format rejected', offset: stage === 'resuming' ? 7 : undefined});
+        ctx.__emuNativeAudioEvent(id, 'error', {message: 'late callback'});
+        assert.equal(wa.webLoads, 1);
+        assert.equal(wa.__emuAudioId, undefined);
+        assert.deepEqual(wa.webPlay, stage === 'stopped' ? undefined : [true, stage === 'resuming' ? 7 : 2.5]);
+        assert.equal(stops, 0);
+        wa.stop();
+        assert.equal(stops, 1);
+        assert.equal(messages.filter(m => m.id === id && m.action === 'destroy').length, 1);
+    }
+    assert.equal(messages.filter(m => m.action === 'load').length, 4);
+});
+
 test('legacy Drill EMS restores missing save fields and first-page locks without resetting existing state', () => {
     const env = environment();
     env.ctx.Game_Event = function () {};

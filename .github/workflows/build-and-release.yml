@@ -50,6 +50,11 @@ jobs:
       - name: Check game runtime regressions
         run: node --test Tests/game-runtime.test.cjs Tests/game-audio.test.cjs
 
+      - name: Check native audio graph formats and rollback
+        run: |
+          xcrun clang -fobjc-arc -framework Foundation -framework AVFoundation Services/Audio/AudioGraphConnection.m Tests/AudioGraphChecks.m -o "$RUNNER_TEMP/emu-audio-checks"
+          "$RUNNER_TEMP/emu-audio-checks"
+
       - name: Check native game server
         run: |
           swiftc -parse-as-library Services/LocalGameServer.swift Services/EmuScriptAssets.swift Tests/LocalGameServerChecks.swift -o "$RUNNER_TEMP/emu-server-checks"
