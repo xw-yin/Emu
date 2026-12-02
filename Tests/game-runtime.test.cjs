@@ -203,7 +203,7 @@ test('memory governor clamps WebContent limits, revokes async Decrypter blobs, a
     assert.equal(env.ctx.AudioManager._seBuffers.length, 1);
 });
 
-test('native audio proxy offloads BGM/BGS/ME to native engine while keeping short SE in WebAudio', () => {
+test('native audio proxy offloads BGM/BGS/ME/SE to native engine with isSE flag', () => {
     const env = environment();
     const audioMessages = [];
     env.ctx.webkit.messageHandlers.emuAudio = {postMessage: msg => audioMessages.push(msg)};
@@ -238,6 +238,7 @@ test('native audio proxy offloads BGM/BGS/ME to native engine while keeping shor
     assert.equal(bgm.isReady(), false);
     assert.equal(audioMessages[0].action, 'load');
     assert.equal(audioMessages[0].url, 'audio/bgm/Theme1.ogg');
+    assert.equal(audioMessages[0].isSE, false);
     let loadFired = 0;
     bgm._loadListeners.push(() => loadFired++);
     bgm.play(true, 1.5);
@@ -258,10 +259,17 @@ test('native audio proxy offloads BGM/BGS/ME to native engine while keeping shor
     bgm.destroy();
     assert.equal(audioMessages[4].action, 'destroy');
 
-    // Short SE -> stays in WebAudio
+    // SE -> routed to native SE pool (isSE: true), zero WebAudio _load
     const se = new env.ctx.WebAudio('audio/se/Cursor1.ogg');
+    assert.equal(webAudioLoads, 0);
+    assert.ok(se.__emuAudioId);
+    const seLoad = audioMessages.find(m => m.id === se.__emuAudioId && m.action === 'load');
+    assert.equal(seLoad.isSE, true);
+
+    // Custom/non-standard URL stays in WebAudio
+    const custom = new env.ctx.WebAudio('custom/synth.wav');
     assert.equal(webAudioLoads, 1);
-    assert.equal(se.__emuAudioId, undefined);
+    assert.equal(custom.__emuAudioId, undefined);
 });
 
 test('legacy Drill EMS restores missing save fields and first-page locks without resetting existing state', () => {

@@ -15,6 +15,14 @@ final class NativeAudioEngine {
     private let queue = DispatchQueue(label: "com.emu.nativeaudio", qos: .userInitiated)
     private let engine = AVAudioEngine()
     private var channels: [Int: StreamChannel] = [:]
+    private var seChannels: [Int: SEChannel] = [:]
+    private var sePool: [SEPoolSlot] = []
+    private var seCache: [String: AVAudioPCMBuffer] = [:]
+    private var seCacheOrder: [String] = []
+    private var seSlotSeq: UInt64 = 0
+    private let sePoolSize = 12
+    private let maxSECacheEntries = 48
+    private let seFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
     private var isEngineStarted = false
     private var isHostPaused = false
     
@@ -278,6 +286,40 @@ final class NativeAudioEngine {
         }
     }
     
+    // MARK: - 预挂载 SE 音效池与轻量句柄（零动态节点挂载 + LRU PCM 缓存，彻底消灭 WebKit SE 解码崩溃）
+
+    private final class SEPoolSlot {
+        let playerNode = AVAudioPlayerNode()
+        let varispeedNode = AVAudioUnitVarispeed()
+        var ownerChannelId: Int?
+        var generation: UInt64 = 0
+        var isBusy = false
+        var startedAt: UInt64 = 0
+    }
+
+    private final class SEChannel {
+        let id: Int
+        let displayName: String
+        let pcmBuffer: AVAudioPCMBuffer
+        var volume: Float = 1.0
+        var pitch: Float = 1.0
+        var pan: Float = 0.0
+        var isPlaying = false
+        var activeSlotIndex: Int?
+        var activeSlotGen: UInt64 = 0
+
+        init(id: Int, displayName: String, pcmBuffer: AVAudioPCMBuffer) {
+            self.id = id
+            self.displayName = displayName
+            self.pcmBuffer = pcmBuffer
+        }
+
+        var durationSeconds: Double {
+            guard pcmBuffer.format.sampleRate > 0 else { return 0 }
+            return Double(pcmBuffer.frameLength) / pcmBuffer.format.sampleRate
+        }
+    }
+
     // MARK: - JS Bridge 指令入口
     
     func handleMessage(_ body: [String: Any]) {
@@ -288,7 +330,8 @@ final class NativeAudioEngine {
             switch action {
             case "load":
                 let urlPath = body["url"] as? String ?? ""
-                self.loadChannel(id: id, relativeURL: urlPath)
+                let isSE = body["isSE"] as? Bool ?? false
+                self.loadChannel(id: id, relativeURL: urlPath, isSE: isSE)
             case "play":
                 let loop = body["loop"] as? Bool ?? false
                 let offset = body["offset"] as? Double ?? 0
@@ -412,12 +455,130 @@ final class NativeAudioEngine {
         return data[0] == 0x4F && data[1] == 0x67 && data[2] == 0x67 && data[3] == 0x53
     }
     
-    private func loadChannel(id: Int, relativeURL: String) {
+    private func ensureSEPoolReady() {
+        guard sePool.isEmpty else { return }
+        try? configureAudioSessionIfNeeded()
+        for _ in 0..<sePoolSize {
+            let slot = SEPoolSlot()
+            engine.attach(slot.playerNode)
+            engine.attach(slot.varispeedNode)
+            engine.connect(slot.playerNode, to: slot.varispeedNode, format: seFormat)
+            engine.connect(slot.varispeedNode, to: engine.mainMixerNode, format: nil)
+            sePool.append(slot)
+        }
+    }
+
+    private func cachedSEBuffer(for key: String) -> AVAudioPCMBuffer? {
+        guard let buf = seCache[key] else { return nil }
+        if let idx = seCacheOrder.firstIndex(of: key) {
+            seCacheOrder.remove(at: idx)
+        }
+        seCacheOrder.append(key)
+        return buf
+    }
+
+    private func storeSEBuffer(_ buffer: AVAudioPCMBuffer, for key: String) {
+        if seCache[key] == nil, seCacheOrder.count >= maxSECacheEntries, let oldest = seCacheOrder.first {
+            seCacheOrder.removeFirst()
+            seCache.removeValue(forKey: oldest)
+        }
+        seCache[key] = buffer
+        if let idx = seCacheOrder.firstIndex(of: key) {
+            seCacheOrder.remove(at: idx)
+        }
+        seCacheOrder.append(key)
+    }
+
+    private func decodeShortSEBuffer(from source: AudioChunkSource) -> AVAudioPCMBuffer? {
+        let srcFmt = source.format
+        guard srcFmt.sampleRate > 0, srcFmt.channelCount > 0 else { return nil }
+        let maxShortFrames = UInt32(srcFmt.sampleRate * 6.0)
+        guard source.totalFrames > 0, source.totalFrames <= maxShortFrames else { return nil }
+        let total = AVAudioFrameCount(source.totalFrames)
+        guard let raw = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: total) else { return nil }
+        var written: AVAudioFrameCount = 0
+        let step: AVAudioFrameCount = 4096
+        guard let tmp = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: step) else { return nil }
+        while written < total {
+            let toRead = min(step, total - written)
+            let got = source.read(into: tmp, maxFrames: toRead)
+            if got == 0 { break }
+            if let dstCh = raw.floatChannelData, let srcCh = tmp.floatChannelData {
+                let chCount = Int(srcFmt.channelCount)
+                for c in 0..<chCount {
+                    memcpy(dstCh[c].advanced(by: Int(written)), srcCh[c], Int(got) * MemoryLayout<Float>.size)
+                }
+            }
+            written += got
+        }
+        raw.frameLength = written
+        guard written > 0 else { return nil }
+        if srcFmt.sampleRate == seFormat.sampleRate && srcFmt.channelCount == seFormat.channelCount {
+            return raw
+        }
+        guard let converter = AVAudioConverter(from: srcFmt, to: seFormat) else { return nil }
+        let ratio = seFormat.sampleRate / srcFmt.sampleRate
+        let outCap = AVAudioFrameCount(ceil(Double(written) * ratio)) + 64
+        guard let converted = AVAudioPCMBuffer(pcmFormat: seFormat, frameCapacity: outCap) else { return nil }
+        var consumed = false
+        var convError: NSError?
+        let status = converter.convert(to: converted, error: &convError) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return raw
+        }
+        guard status != .error, convError == nil, converted.frameLength > 0 else { return nil }
+        return converted
+    }
+
+    private func loadChannel(id: Int, relativeURL: String, isSE: Bool = false) {
         destroyChannel(id: id)
+        if isSE, let resolved = LocalGameServer.shared.resolveAudioAsset(relativePath: relativeURL) {
+            let cacheKey = resolved.url.path
+            if let cached = cachedSEBuffer(for: cacheKey) {
+                let ch = SEChannel(id: id, displayName: relativeURL, pcmBuffer: cached)
+                seChannels[id] = ch
+                emit(id: id, event: "ready", payload: [
+                    "duration": ch.durationSeconds,
+                    "sampleRate": seFormat.sampleRate,
+                    "loopStart": 0.0,
+                    "loopLength": 0.0
+                ])
+                return
+            }
+            if let source = openAudioSource(relativeURL: relativeURL) {
+                if let pcm = decodeShortSEBuffer(from: source) {
+                    source.close()
+                    storeSEBuffer(pcm, for: cacheKey)
+                    let ch = SEChannel(id: id, displayName: relativeURL, pcmBuffer: pcm)
+                    seChannels[id] = ch
+                    emit(id: id, event: "ready", payload: [
+                        "duration": ch.durationSeconds,
+                        "sampleRate": seFormat.sampleRate,
+                        "loopStart": 0.0,
+                        "loopLength": 0.0
+                    ])
+                    return
+                }
+                // 超过 6 秒的长音频自动回落到流式通道
+                attachStreamChannel(id: id, relativeURL: relativeURL, source: source)
+                return
+            }
+            emit(id: id, event: "error", payload: ["message": "原生音频无法打开: \(relativeURL)"])
+            return
+        }
         guard let source = openAudioSource(relativeURL: relativeURL) else {
             emit(id: id, event: "error", payload: ["message": "原生音频无法打开: \(relativeURL)"])
             return
         }
+        attachStreamChannel(id: id, relativeURL: relativeURL, source: source)
+    }
+
+    private func attachStreamChannel(id: Int, relativeURL: String, source: AudioChunkSource) {
         let channel = StreamChannel(id: id, displayName: relativeURL, source: source)
         // 先配置 AVAudioSession 再挂载节点，避免首次 play() 切换 category 触发 ConfigurationChange 掐断引擎
         try? configureAudioSessionIfNeeded()
@@ -436,6 +597,10 @@ final class NativeAudioEngine {
     }
     
     private func playChannel(id: Int, loop: Bool, offset: Double, volume: Float?, pitch: Float?, pan: Float?) {
+        if let se = seChannels[id] {
+            playSEChannel(se, loop: loop, volume: volume, pitch: pitch, pan: pan)
+            return
+        }
         guard let channel = channels[id] else { return }
         do {
             try ensureEngineRunning()
@@ -483,7 +648,85 @@ final class NativeAudioEngine {
         }
     }
     
+    private func playSEChannel(_ se: SEChannel, loop: Bool, volume: Float?, pitch: Float?, pan: Float?) {
+        guard !isHostPaused else { return }
+        ensureSEPoolReady()
+        do {
+            try ensureEngineRunning()
+        } catch {
+            emit(id: se.id, event: "error", payload: ["message": "音频引擎启动失败: \(error.localizedDescription)"])
+            return
+        }
+        if let volume { se.volume = max(0, min(1, volume)) }
+        if let pitch { se.pitch = max(0.25, min(4.0, pitch)) }
+        if let pan { se.pan = max(-1, min(1, pan)) }
+
+        // 若该 SE 已占着槽位，先停掉；否则优先挑空闲槽位，满载时复用最早发声的槽位
+        let slotIdx: Int
+        if let existing = se.activeSlotIndex, existing < sePool.count, sePool[existing].ownerChannelId == se.id {
+            slotIdx = existing
+        } else if let freeIdx = sePool.firstIndex(where: { !$0.isBusy }) {
+            slotIdx = freeIdx
+        } else {
+            slotIdx = sePool.enumerated().min(by: { $0.element.startedAt < $1.element.startedAt })?.offset ?? 0
+        }
+        let slot = sePool[slotIdx]
+        if let prevOwner = slot.ownerChannelId, prevOwner != se.id, let prevSE = seChannels[prevOwner] {
+            prevSE.isPlaying = false
+            prevSE.activeSlotIndex = nil
+            emit(id: prevOwner, event: "ended", payload: [:])
+        }
+        slot.generation &+= 1
+        let gen = slot.generation
+        seSlotSeq &+= 1
+        slot.startedAt = seSlotSeq
+        slot.ownerChannelId = se.id
+        slot.isBusy = true
+        slot.playerNode.stop()
+        slot.playerNode.volume = se.volume
+        slot.playerNode.pan = se.pan
+        slot.varispeedNode.rate = se.pitch
+        se.activeSlotIndex = slotIdx
+        se.activeSlotGen = gen
+        se.isPlaying = true
+
+        let options: AVAudioPlayerNodeBufferOptions = loop ? [.loops] : []
+        slot.playerNode.scheduleBuffer(se.pcmBuffer, at: nil, options: options) { [weak self] in
+            self?.queue.async {
+                guard let self, slotIdx < self.sePool.count else { return }
+                let s = self.sePool[slotIdx]
+                guard s.generation == gen else { return }
+                s.isBusy = false
+                s.ownerChannelId = nil
+                if let cur = self.seChannels[se.id], cur.activeSlotIndex == slotIdx, cur.activeSlotGen == gen {
+                    cur.isPlaying = false
+                    cur.activeSlotIndex = nil
+                }
+                self.emit(id: se.id, event: "ended", payload: [:])
+            }
+        }
+        slot.playerNode.play()
+    }
+
+    private func stopSEChannel(_ se: SEChannel) {
+        se.isPlaying = false
+        if let idx = se.activeSlotIndex, idx < sePool.count {
+            let slot = sePool[idx]
+            if slot.ownerChannelId == se.id && slot.generation == se.activeSlotGen {
+                slot.generation &+= 1
+                slot.isBusy = false
+                slot.ownerChannelId = nil
+                slot.playerNode.stop()
+            }
+        }
+        se.activeSlotIndex = nil
+    }
+
     private func stopChannel(id: Int) {
+        if let se = seChannels[id] {
+            stopSEChannel(se)
+            return
+        }
         guard let channel = channels[id] else { return }
         channel.cancelFade()
         channel.generation &+= 1
@@ -494,6 +737,10 @@ final class NativeAudioEngine {
     }
     
     private func destroyChannel(id: Int) {
+        if let se = seChannels.removeValue(forKey: id) {
+            stopSEChannel(se)
+            return
+        }
         guard let channel = channels.removeValue(forKey: id) else { return }
         channel.cancelFade()
         channel.generation &+= 1
@@ -508,6 +755,18 @@ final class NativeAudioEngine {
         for id in Array(channels.keys) {
             destroyChannel(id: id)
         }
+        seChannels.removeAll()
+        for slot in sePool {
+            slot.generation &+= 1
+            slot.isBusy = false
+            slot.ownerChannelId = nil
+            slot.playerNode.stop()
+            engine.detach(slot.playerNode)
+            engine.detach(slot.varispeedNode)
+        }
+        sePool.removeAll()
+        seCache.removeAll()
+        seCacheOrder.removeAll()
         if engine.isRunning {
             engine.stop()
         }
@@ -517,8 +776,15 @@ final class NativeAudioEngine {
     }
     
     private func setVolume(id: Int, volume: Float) {
-        guard let channel = channels[id] else { return }
         let clamped = max(0, min(1, volume))
+        if let se = seChannels[id] {
+            se.volume = clamped
+            if let idx = se.activeSlotIndex, idx < sePool.count, sePool[idx].ownerChannelId == id {
+                sePool[idx].playerNode.volume = clamped
+            }
+            return
+        }
+        guard let channel = channels[id] else { return }
         channel.volume = clamped
         if channel.fadeTimer == nil {
             channel.playerNode.volume = clamped
@@ -526,15 +792,29 @@ final class NativeAudioEngine {
     }
     
     private func setPitch(id: Int, pitch: Float) {
-        guard let channel = channels[id] else { return }
         let clamped = max(0.25, min(4.0, pitch))
+        if let se = seChannels[id] {
+            se.pitch = clamped
+            if let idx = se.activeSlotIndex, idx < sePool.count, sePool[idx].ownerChannelId == id {
+                sePool[idx].varispeedNode.rate = clamped
+            }
+            return
+        }
+        guard let channel = channels[id] else { return }
         channel.pitch = clamped
         channel.varispeedNode.rate = clamped
     }
     
     private func setPan(id: Int, pan: Float) {
-        guard let channel = channels[id] else { return }
         let clamped = max(-1, min(1, pan))
+        if let se = seChannels[id] {
+            se.pan = clamped
+            if let idx = se.activeSlotIndex, idx < sePool.count, sePool[idx].ownerChannelId == id {
+                sePool[idx].playerNode.pan = clamped
+            }
+            return
+        }
+        guard let channel = channels[id] else { return }
         channel.pan = clamped
         channel.playerNode.pan = clamped
     }
@@ -599,6 +879,9 @@ final class NativeAudioEngine {
             for channel in channels.values where channel.isPlaying {
                 channel.isPausedByHost = true
                 channel.playerNode.pause()
+            }
+            for se in seChannels.values where se.isPlaying {
+                stopSEChannel(se)
             }
             if engine.isRunning { engine.pause() }
         } else {

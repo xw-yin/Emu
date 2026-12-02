@@ -1283,15 +1283,19 @@
                 });
             }
             wrap(window.AudioManager, 'playSe', original => function (...args) {
-                // 清理已播完的旧 SE buffer，防止高频音效堆积数十 MB PCM
-                if (Array.isArray(this._seBuffers) && this._seBuffers.length > 8) {
+                // 清理已播完的旧 SE buffer（包括原生 SE 句柄），防止高频音效堆积
+                if (Array.isArray(this._seBuffers) && this._seBuffers.length > 0) {
+                    const staticSet = new Set(Array.isArray(this._staticBuffers) ? this._staticBuffers : []);
                     this._seBuffers = this._seBuffers.filter(wa => {
-                        if (wa && typeof wa.isPlaying === 'function' && !wa.isPlaying()) {
-                            try {
-                                wa._buffer = null;
-                                wa._data = null;
-                                if (Array.isArray(wa._loadListeners)) wa._loadListeners.length = 0;
-                            } catch (_) {}
+                        if (wa && typeof wa.isPlaying === 'function' && !wa.isPlaying() && (wa.isReady?.() !== false)) {
+                            if (!staticSet.has(wa)) {
+                                try {
+                                    if (wa.__emuAudioId) wa.destroy?.();
+                                    wa._buffer = null;
+                                    wa._data = null;
+                                    if (Array.isArray(wa._loadListeners)) wa._loadListeners.length = 0;
+                                } catch (_) {}
+                            }
                             return false;
                         }
                         return true;
@@ -1308,6 +1312,11 @@
     function postNativeAudio(msg) {
         try { window.webkit?.messageHandlers?.emuAudio?.postMessage(msg); } catch (_) {}
     }
+    function isSEAudioUrl(url) {
+        if (typeof url !== 'string' || !url) return false;
+        const lower = url.toLowerCase();
+        return lower.includes('/se/') || lower.startsWith('audio/se/');
+    }
     function shouldUseNativeAudio(url) {
         if (window.__emuNativeAudioEnabled === false) return false;
         if (!window.webkit?.messageHandlers?.emuAudio) return false;
@@ -1316,6 +1325,7 @@
         return lower.includes('/bgm/') || lower.startsWith('audio/bgm/') ||
                lower.includes('/bgs/') || lower.startsWith('audio/bgs/') ||
                lower.includes('/me/') || lower.startsWith('audio/me/') ||
+               lower.includes('/se/') || lower.startsWith('audio/se/') ||
                lower.includes('/voice/') || lower.startsWith('audio/voice/');
     }
     let nativeAudioLogged = false;
@@ -1451,7 +1461,7 @@
             const id = ++nativeAudioSeq;
             this.__emuAudioId = id;
             nativeAudioMap.set(id, this);
-            postNativeAudio({action: 'load', id, url});
+            postNativeAudio({action: 'load', id, url, isSE: isSEAudioUrl(url)});
         });
 
         wrap(proto, 'isReady', original => function () {
@@ -1602,7 +1612,7 @@
         }
         if (!nativeAudioLogged) {
             nativeAudioLogged = true;
-            log('info', '[原生音频] 已接管 BGM/BGS/ME 流式播放（WebKit 音频零拷贝模式）');
+            log('info', '[原生音频] 已接管 BGM/BGS/ME/SE 原生播放（WebKit 音频零拷贝模式）');
         }
     }
 
