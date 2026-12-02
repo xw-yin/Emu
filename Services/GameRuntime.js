@@ -1305,16 +1305,18 @@
             });
         }
 
-        // 7. 钳制 TRP_Particle 粒子并发上限（部分游戏默认 maxParticles=100000，烟花等 9 联发子发射器会瞬间打爆 iOS WebKit GPU/内存）
-        const MAX_GLOBAL_PARTICLES = 500;
-        const MAX_EMITTER_PARTICLES = 250;
+        // 7. 钳制 TRP_Particle 粒子并发上限（含读档恢复的 $gameScreen._particle、单发射器上限与最大同时发射器数量）
+        // 避免烟花 9 联发 + kikusMulti 等瞬间生成数十个发射器、数千个 512x512 叠加粒子打爆 iOS WebKit GPU/内存。
+        const MAX_GLOBAL_PARTICLES = 240;
+        const MAX_EMITTER_PARTICLES = 60;
+        const MAX_CONCURRENT_EMITTERS = 16;
+        const clampParticleLimit = (gp) => {
+            if (!gp || typeof gp !== 'object') return;
+            if (!gp.maxParticles || gp.maxParticles <= 0 || gp.maxParticles > MAX_GLOBAL_PARTICLES) {
+                gp.maxParticles = MAX_GLOBAL_PARTICLES;
+            }
+        };
         if (window.Game_Particle?.prototype) {
-            const clampParticleLimit = (gp) => {
-                if (!gp) return;
-                if (!gp.maxParticles || gp.maxParticles <= 0 || gp.maxParticles > MAX_GLOBAL_PARTICLES) {
-                    gp.maxParticles = MAX_GLOBAL_PARTICLES;
-                }
-            };
             wrap(window.Game_Particle.prototype, 'initialize', original => function (...args) {
                 const res = original.apply(this, args);
                 clampParticleLimit(this);
@@ -1327,6 +1329,31 @@
             });
             clampParticleLimit(window.$gameScreen?._particle);
         }
+        if (window.DataManager) {
+            wrap(window.DataManager, 'extractSaveContents', original => function (...args) {
+                const res = original.apply(this, args);
+                clampParticleLimit(window.$gameScreen?._particle);
+                return res;
+            });
+        }
+        if (window.ParticleSystem?.prototype) {
+            wrap(window.ParticleSystem.prototype, 'update', original => function (particle, ...rest) {
+                clampParticleLimit(particle);
+                return original.call(this, particle, ...rest);
+            });
+            wrap(window.ParticleSystem.prototype, 'createParticleEmitter', original => function (key, data, scene) {
+                if (Array.isArray(this._keys) && this._keys.length >= MAX_CONCURRENT_EMITTERS) {
+                    const oldestKey = this._keys[0];
+                    const oldest = this._emitters?.[oldestKey];
+                    if (oldest) {
+                        try { oldest.destroy?.(); } catch (_) {}
+                        delete this._emitters[oldestKey];
+                    }
+                    this._keys.shift();
+                }
+                return original.call(this, key, data, scene);
+            });
+        }
         if (window.ParticleEmitter?.prototype) {
             wrap(window.ParticleEmitter.prototype, 'start', original => function (...args) {
                 if (this._config && (!this._config.maxParticles || this._config.maxParticles > MAX_EMITTER_PARTICLES)) {
@@ -1334,6 +1361,25 @@
                 }
                 return original.apply(this, args);
             });
+        }
+
+        // 8. 钳制 PIXI BlurFilter 极端模糊半径与 pass 数（如模糊值 65 会分配超大离屏 FBO 纹理并跑 8 次全屏模糊）
+        const BlurFilterProto = window.PIXI?.filters?.BlurFilter?.prototype;
+        if (BlurFilterProto) {
+            const blurDesc = Object.getOwnPropertyDescriptor(BlurFilterProto, 'blur');
+            if (blurDesc && blurDesc.configurable && !blurDesc.set?.__emuClamped) {
+                const setter = function (v) {
+                    const clamped = Math.min(Number(v) || 0, 24);
+                    if (typeof this.quality === 'number' && this.quality > 2) this.quality = 2;
+                    if (blurDesc.set) blurDesc.set.call(this, clamped);
+                };
+                setter.__emuClamped = true;
+                Object.defineProperty(BlurFilterProto, 'blur', {
+                    configurable: true,
+                    get: blurDesc.get,
+                    set: setter
+                });
+            }
         }
     }
 

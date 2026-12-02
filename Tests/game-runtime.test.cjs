@@ -1293,24 +1293,36 @@ test('native audio survives YEP_X_CoreUpdatesOpt overrides, proxies OcRam_Audio_
     assert.ok(audioMsgs.some(m => m.action === 'masterVolume' && m.value === 0.6));
 });
 
-test('TRP_Particle maxParticles is clamped to mobile-safe caps', () => {
+test('TRP_Particle maxParticles is clamped across saves, ParticleSystem.update, and concurrent emitter cap', () => {
     const env = environment();
     env.ctx.SceneManager = {run() {}};
+    env.ctx.DataManager = {extractSaveContents() { env.ctx.$gameScreen = {_particle: {maxParticles: 100000}}; }};
     function Game_Particle() { this.initialize(); }
     Game_Particle.prototype.initialize = function () { this.maxParticles = 100000; };
     Game_Particle.prototype.resetMaxParticles = function () { this.maxParticles = 0; };
     function ParticleEmitter() { this._config = {maxParticles: 10000}; }
     ParticleEmitter.prototype.start = function () { return this._config.maxParticles; };
+    function ParticleSystem() { this._keys = []; this._emitters = {}; }
+    ParticleSystem.prototype.update = function (particle) { return particle.maxParticles; };
+    ParticleSystem.prototype.createParticleEmitter = function (key) {
+        this._keys.push(key);
+        this._emitters[key] = {destroyed: false, destroy() { this.destroyed = true; }};
+    };
     env.ctx.Game_Particle = Game_Particle;
     env.ctx.ParticleEmitter = ParticleEmitter;
+    env.ctx.ParticleSystem = ParticleSystem;
     env.ctx.$gameScreen = {_particle: {maxParticles: 100000}};
 
     env.ctx.__emuInstallRuntime();
-    assert.equal(env.ctx.$gameScreen._particle.maxParticles, 500);
-    const gp = new env.ctx.Game_Particle();
-    assert.equal(gp.maxParticles, 500);
-    gp.resetMaxParticles();
-    assert.equal(gp.maxParticles, 500);
+    assert.equal(env.ctx.$gameScreen._particle.maxParticles, 240);
+    // Simulate loading a save file with saved maxParticles=100000
+    env.ctx.DataManager.extractSaveContents();
+    assert.equal(env.ctx.$gameScreen._particle.maxParticles, 240);
+    const ps = new env.ctx.ParticleSystem();
+    const staleParticle = {maxParticles: 100000};
+    assert.equal(ps.update(staleParticle), 240);
+    for (let i = 0; i < 20; i++) ps.createParticleEmitter('fw_' + i);
+    assert.equal(ps._keys.length, 16, 'caps concurrent particle emitters to 16');
     const em = new env.ctx.ParticleEmitter();
-    assert.equal(em.start(), 250);
+    assert.equal(em.start(), 60);
 });
