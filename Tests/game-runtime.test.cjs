@@ -1207,3 +1207,80 @@ test('legacy mixed-case plugin journals remain readable and are cleared only aft
     assert.equal(journal.size, 0);
     assert.equal(env.requests[0].url, '/save/plugin_globaldata.rpgsave');
 });
+
+test('native audio survives YEP_X_CoreUpdatesOpt overrides, proxies OcRam_Audio_EX fadeTo_OC, and fires MV _onLoad', () => {
+    const env = environment();
+    const audioMsgs = [];
+    env.ctx.webkit.messageHandlers.emuAudio = {postMessage(msg) { audioMsgs.push(msg); }};
+    function FakeWebAudio(url) { this.initialize(url); }
+    FakeWebAudio.setMasterVolume = function (v) { this._masterVolume = v; };
+    FakeWebAudio.prototype = {
+        initialize(url) { this._url = url; this._origCalled = true; },
+        clear() {},
+        isReady() { return false; },
+        isError() { return false; },
+        isPlaying() { return false; },
+        play() {},
+        stop() {},
+        fadeIn() {},
+        fadeOut() {},
+        seek() { return 0; },
+        _onLoad() {
+            while (this._loadListeners.length > 0) this._loadListeners.shift()();
+        },
+        addLoadListener(fn) {
+            if (this.isReady()) fn();
+            else this._loadListeners.push(fn);
+        }
+    };
+    Object.defineProperty(FakeWebAudio.prototype, 'volume', {
+        configurable: true,
+        get() { return this._volume; },
+        set(v) { this._volume = v; }
+    });
+    env.ctx.WebAudio = FakeWebAudio;
+    env.ctx.SceneManager = {run() {}};
+    // 1. Initial install after rpg_managers.js
+    env.ctx.__emuInstallRuntime();
+
+    // 2. Simulate YEP_X_CoreUpdatesOpt overwriting initialize/volume/fadeOut
+    FakeWebAudio.prototype.initialize = function (url) { this._url = url; this._yepInit = true; };
+    Object.defineProperty(FakeWebAudio.prototype, 'volume', {
+        configurable: true,
+        get() { return this._volume; },
+        set(v) { this._volume = v; this._yepVol = true; }
+    });
+    FakeWebAudio.prototype.fadeOut = function () { this._yepFadeOut = true; };
+    // 3. Simulate OcRam_Audio_EX adding fadeTo_OC that assumes _gainNode exists
+    FakeWebAudio.prototype.fadeTo_OC = function () { throw new Error('must not touch missing _gainNode'); };
+
+    // 4. SceneManager.run() reinstalls native audio hooks cleanly
+    env.ctx.SceneManager.run();
+
+    // 5. Simulate OcRam_Audio_EX.playBgm: volume=0 -> play -> fadeTo_OC(2, 25)
+    const bgm = new FakeWebAudio('audio/bgm/Theme6.m4a');
+    assert.ok(bgm.__emuAudioId, 'native audio intercepts BGM even after YEP_X_CoreUpdatesOpt overwrite');
+    assert.equal(bgm._yepInit, undefined);
+    let mvLoadListenerFired = 0;
+    bgm.addLoadListener(() => { mvLoadListenerFired++; });
+    bgm.volume = 0;
+    assert.equal(bgm._yepVol, undefined);
+    bgm.play(true, 0);
+    bgm.fadeTo_OC(2, 25);
+
+    // 6. Native side emits ready -> play (volume 0) then fadeTo (target 0.25, duration 2), plus MV _onLoad
+    env.ctx.__emuNativeAudioEvent(bgm.__emuAudioId, 'ready', {duration: 120, sampleRate: 44100});
+    assert.equal(mvLoadListenerFired, 1, 'fires MV WebAudio._onLoad listeners');
+    const playMsg = audioMsgs.find(m => m.action === 'play');
+    const fadeToMsg = audioMsgs.find(m => m.action === 'fadeTo');
+    assert.ok(playMsg);
+    assert.equal(playMsg.volume, 0);
+    assert.ok(fadeToMsg);
+    assert.equal(fadeToMsg.target, 0.25);
+    assert.equal(fadeToMsg.duration, 2);
+    assert.equal(bgm._volume, 0.25);
+
+    // 7. Master volume forwards to native engine
+    FakeWebAudio.setMasterVolume(0.6);
+    assert.ok(audioMsgs.some(m => m.action === 'masterVolume' && m.value === 0.6));
+});

@@ -1265,7 +1265,7 @@
 
         // 6. 释放已停止/切换的 BGM/BGS/ME/SE 解码后 PCM AudioBuffer 引用 (单首可达 60~90MB)
         if (window.AudioManager) {
-            for (const [method, prop] of [['stopBgm', '_bgmBuffer'], ['stopBgs', '_bgsBuffer'], ['stopMe', '_meBuffer']]) {
+            for (const [method, prop] of [['stopBgm', '_bgmBuffer'], ['stopBgs', '_bgsBuffer'], ['stopBgs2', '_bgs2Buffer'], ['stopBgs3', '_bgs3Buffer'], ['stopMe', '_meBuffer']]) {
                 wrap(window.AudioManager, method, original => function (...args) {
                     const prev = this?.[prop];
                     const result = original.apply(this, args);
@@ -1318,6 +1318,21 @@
                lower.includes('/me/') || lower.startsWith('audio/me/') ||
                lower.includes('/voice/') || lower.startsWith('audio/voice/');
     }
+    let nativeAudioLogged = false;
+    function fireNativeLoadListeners(wa) {
+        try {
+            if (typeof wa._callLoadListeners === 'function') {
+                wa._callLoadListeners();
+            } else if (typeof wa._onLoad === 'function') {
+                wa._onLoad();
+            } else if (Array.isArray(wa._loadListeners)) {
+                while (wa._loadListeners.length > 0) {
+                    const fn = wa._loadListeners.shift();
+                    try { fn?.(wa); } catch (_) {}
+                }
+            }
+        } catch (_) {}
+    }
     window.__emuNativeAudioEvent = (id, event, payload = {}) => {
         const wa = nativeAudioMap.get(id);
         if (!wa) return;
@@ -1329,7 +1344,6 @@
             wa._loopStart = Number(payload.loopStart) || 0;
             wa._loopLength = Number(payload.loopLength) || 0;
             wa._sampleRate = Number(payload.sampleRate) || 44100;
-            try { wa._callLoadListeners?.(); } catch (_) {}
             if (wa._emuPendingPlay) {
                 const req = wa._emuPendingPlay;
                 wa._emuPendingPlay = null;
@@ -1343,12 +1357,19 @@
                     pitch: typeof wa._pitch === 'number' ? wa._pitch : 1,
                     pan: typeof wa._pan === 'number' ? wa._pan : 0
                 });
-                if (typeof wa._emuPendingFadeIn === 'number') {
+                if (wa._emuPendingFadeTo) {
+                    const fadeTo = wa._emuPendingFadeTo;
+                    wa._emuPendingFadeTo = null;
+                    wa._emuPendingFadeIn = null;
+                    wa._volume = fadeTo.target;
+                    postNativeAudio({action: 'fadeTo', id, target: fadeTo.target, duration: fadeTo.duration});
+                } else if (typeof wa._emuPendingFadeIn === 'number') {
                     const dur = wa._emuPendingFadeIn;
                     wa._emuPendingFadeIn = null;
                     postNativeAudio({action: 'fadeIn', id, duration: dur});
                 }
             }
+            fireNativeLoadListeners(wa);
         } else if (event === 'ended') {
             wa._emuPlaying = false;
             if (Array.isArray(wa._stopListeners)) {
@@ -1362,6 +1383,7 @@
             // 原生流式引擎无法打开时自动无缝降级回原版 WebAudio，确保游戏不会静音
             const pendingPlay = wa._emuPendingPlay;
             const pendingFade = wa._emuPendingFadeIn;
+            const pendingFadeTo = wa._emuPendingFadeTo;
             const origInit = wa.__emuOrigInit;
             const url = wa._url;
             const vol = wa._volume;
@@ -1372,6 +1394,7 @@
             delete wa.__emuAudioId;
             wa._emuPendingPlay = null;
             wa._emuPendingFadeIn = null;
+            wa._emuPendingFadeTo = null;
             wa._emuPlaying = false;
             if (typeof origInit === 'function' && url) {
                 try {
@@ -1382,7 +1405,11 @@
                     for (const fn of listeners) wa.addLoadListener?.(fn);
                     if (pendingPlay) {
                         wa.play(pendingPlay.loop, pendingPlay.offset);
-                        if (typeof pendingFade === 'number') wa.fadeIn?.(pendingFade);
+                        if (pendingFadeTo && typeof wa.fadeTo_OC === 'function') {
+                            wa.fadeTo_OC(pendingFadeTo.duration, pendingFadeTo.target * 100);
+                        } else if (typeof pendingFade === 'number') {
+                            wa.fadeIn?.(pendingFade);
+                        }
                     }
                     return;
                 } catch (_) {}
@@ -1393,9 +1420,10 @@
 
     function installNativeAudio() {
         const proto = window.WebAudio?.prototype;
-        if (!proto || proto.__emuNativeAudioInstalled || !window.webkit?.messageHandlers?.emuAudio) return;
-        proto.__emuNativeAudioInstalled = true;
+        if (!proto || !window.webkit?.messageHandlers?.emuAudio) return;
 
+        // 幂等重挂：像 YEP_X_CoreUpdatesOpt 等插件会在加载阶段覆写 WebAudio.prototype.initialize/volume/fadeOut，
+        // 不能用一次性 boolean 锁死，每次 install() 均需对被覆写的方法重新套壳。
         wrap(proto, 'initialize', original => function (url) {
             if (!shouldUseNativeAudio(url)) {
                 return original.call(this, url);
@@ -1418,6 +1446,7 @@
             this._emuLoop = false;
             this._emuPendingPlay = null;
             this._emuPendingFadeIn = null;
+            this._emuPendingFadeTo = null;
             this.__emuOrigInit = original;
             const id = ++nativeAudioSeq;
             this.__emuAudioId = id;
@@ -1460,6 +1489,8 @@
         wrap(proto, 'stop', original => function () {
             if (!this.__emuAudioId) return original.call(this);
             this._emuPendingPlay = null;
+            this._emuPendingFadeIn = null;
+            this._emuPendingFadeTo = null;
             this._emuPlaying = false;
             postNativeAudio({action: 'stop', id: this.__emuAudioId});
             if (Array.isArray(this._stopListeners)) {
@@ -1473,6 +1504,8 @@
             if (!this.__emuAudioId) return original ? original.call(this) : undefined;
             const id = this.__emuAudioId;
             this._emuPendingPlay = null;
+            this._emuPendingFadeIn = null;
+            this._emuPendingFadeTo = null;
             this._emuPlaying = false;
             nativeAudioMap.delete(id);
             postNativeAudio({action: 'destroy', id});
@@ -1482,10 +1515,13 @@
                 if (!this.__emuAudioId) return;
                 const id = this.__emuAudioId;
                 this._emuPendingPlay = null;
+                this._emuPendingFadeIn = null;
+                this._emuPendingFadeTo = null;
                 this._emuPlaying = false;
                 nativeAudioMap.delete(id);
                 postNativeAudio({action: 'destroy', id});
             };
+            proto.destroy.__emuObserved = true;
         }
         wrap(proto, 'fadeIn', original => function (duration) {
             if (!this.__emuAudioId) return original.call(this, duration);
@@ -1498,7 +1534,28 @@
         });
         wrap(proto, 'fadeOut', original => function (duration) {
             if (!this.__emuAudioId) return original.call(this, duration);
+            this._emuPendingFadeIn = null;
+            this._emuPendingFadeTo = null;
             postNativeAudio({action: 'fadeOut', id: this.__emuAudioId, duration: Number(duration) || 0});
+        });
+        // 兼容 OcRam_Audio_EX 插件：playBgm 会先把 bgm.volume 置 0 再调 fadeTo_OC(duration, targetVol0to100)
+        // 原版 fadeTo_OC 直接访问 _gainNode 并在缺失时递归调用 _startPlaying，会导致原生音频永远停在 0 音量。
+        wrap(proto, 'fadeTo_OC', original => function (duration, tv) {
+            if (!this.__emuAudioId) return original.call(this, duration, tv);
+            let target = Number(tv);
+            if (!Number.isFinite(target)) target = 0;
+            target = Math.min(1, Math.max(0, Math.abs(target) / 100));
+            const dur = Math.max(0, Number(duration) || 0);
+            this._fading = true;
+            if (this._timerHandle) clearTimeout(this._timerHandle);
+            this._timerHandle = setTimeout(() => { this._fading = false; }, dur * 1000);
+            if (!this._emuReady) {
+                this._emuPendingFadeTo = {target, duration: dur};
+                this._emuPendingFadeIn = null;
+                return;
+            }
+            this._volume = target;
+            postNativeAudio({action: 'fadeTo', id: this.__emuAudioId, target, duration: dur});
         });
         wrap(proto, 'seek', original => function () {
             if (!this.__emuAudioId) return original.call(this);
@@ -1515,26 +1572,38 @@
             return pos;
         });
 
-        // 代理 volume / pitch / pan 属性 setter，实时同步给原生流式引擎
+        wrap(window.WebAudio, 'setMasterVolume', original => function (value) {
+            const result = original.call(this, value);
+            const v = Number(value);
+            if (Number.isFinite(v)) postNativeAudio({action: 'masterVolume', id: 0, value: v});
+            return result;
+        });
+
+        // 代理 volume / pitch / pan 属性 setter，实时同步给原生流式引擎（支持插件覆写后重新代理）
         for (const [prop, field] of [['volume', '_volume'], ['pitch', '_pitch'], ['pan', '_pan']]) {
             const desc = Object.getOwnPropertyDescriptor(proto, prop);
-            if (desc && desc.configurable) {
+            if (desc && desc.configurable && !desc.set?.__emuNativeAudio) {
+                const setter = function (value) {
+                    if (this.__emuAudioId) {
+                        this[field] = Number(value);
+                        postNativeAudio({action: prop, id: this.__emuAudioId, value: Number(value)});
+                        return;
+                    }
+                    if (desc.set) desc.set.call(this, value);
+                    else this[field] = value;
+                };
+                setter.__emuNativeAudio = true;
                 Object.defineProperty(proto, prop, {
                     configurable: true,
                     get: desc.get || function () { return this[field]; },
-                    set: function (value) {
-                        if (this.__emuAudioId) {
-                            this[field] = Number(value);
-                            postNativeAudio({action: prop, id: this.__emuAudioId, value: Number(value)});
-                            return;
-                        }
-                        if (desc.set) desc.set.call(this, value);
-                        else this[field] = value;
-                    }
+                    set: setter
                 });
             }
         }
-        log('info', '[原生音频] 已接管 BGM/BGS/ME 流式播放（WebKit 音频零拷贝模式）');
+        if (!nativeAudioLogged) {
+            nativeAudioLogged = true;
+            log('info', '[原生音频] 已接管 BGM/BGS/ME 流式播放（WebKit 音频零拷贝模式）');
+        }
     }
 
     function install() {
@@ -1686,6 +1755,8 @@
         // Observe the engine; preserve plugin implementations and readiness checks.
         wrap(window.SceneManager, 'run', original => function (...args) {
             installStorage();
+            installMemoryOptimizer();
+            installNativeAudio();
             log('info', '引擎开始启动: ' + (args[0]?.name || 'unknown'));
             return original.apply(this, args);
         });

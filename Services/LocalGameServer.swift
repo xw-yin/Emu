@@ -777,8 +777,8 @@ final class LocalGameServer: ObservableObject {
             }
         }
 
-        // Install synchronously after the managers are defined, before plugins/main.
-        if ["rpg_managers.js", "rmmz_managers.js", "drill_coreofglobalsave.js", "drill_eventmutiswitch.js"].contains(targetFileURL.lastPathComponent.lowercased()) {
+        // Install synchronously after the managers and core audio/update plugins are defined.
+        if ["rpg_managers.js", "rmmz_managers.js", "drill_coreofglobalsave.js", "drill_eventmutiswitch.js", "yep_x_coreupdatesopt.js", "ocram_audio_ex.js"].contains(targetFileURL.lastPathComponent.lowercased()) {
             fileData.append(Data("\n;window.__emuInstallRuntime && window.__emuInstallRuntime();\n".utf8))
         }
 

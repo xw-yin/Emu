@@ -191,6 +191,7 @@ final class NativeAudioEngine {
         var reachedEOF = false
         var fadeTimer: DispatchSourceTimer?
         var pendingFadeIn: Double?
+        var pendingFadeTo: (target: Float, duration: Double)?
         let displayName: String
         
         private let chunkFrames: AVAudioFrameCount = 4096
@@ -317,6 +318,14 @@ final class NativeAudioEngine {
             case "fadeOut":
                 let duration = (body["duration"] as? NSNumber)?.doubleValue ?? 0
                 self.fadeChannel(id: id, toVolume: 0, fromZero: false, duration: duration, stopOnFinish: true)
+            case "fadeTo":
+                let target = (body["target"] as? NSNumber)?.floatValue ?? 1.0
+                let duration = (body["duration"] as? NSNumber)?.doubleValue ?? 0
+                self.fadeChannel(id: id, toVolume: max(0, min(1, target)), fromZero: false, duration: duration, stopOnFinish: false)
+            case "masterVolume":
+                if let v = (body["value"] as? NSNumber)?.floatValue {
+                    self.setMasterVolume(v)
+                }
             case "pauseAll":
                 self.setHostPaused(true)
             case "resumeAll":
@@ -343,14 +352,21 @@ final class NativeAudioEngine {
     
     // MARK: - 内部实现（全部在 queue 上执行）
     
-    private func ensureEngineRunning() throws {
+    private var isSessionConfigured = false
+    private var masterVolume: Float = 1.0
+
+    private func configureAudioSessionIfNeeded() throws {
+        guard !isSessionConfigured else { return }
         let session = AVAudioSession.sharedInstance()
-        if !isEngineStarted {
-            // 使用 .playback + .mixWithOthers：避免侧边静音键直接掐掉游戏 BGM，同时与 WebKit SE 完美混音
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
-        }
-        _ = engine.mainMixerNode
+        // 使用 .playback + .mixWithOthers：避免侧边静音键直接掐掉游戏 BGM，同时与 WebKit SE 完美混音
+        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try session.setActive(true)
+        isSessionConfigured = true
+    }
+
+    private func ensureEngineRunning() throws {
+        try configureAudioSessionIfNeeded()
+        engine.mainMixerNode.outputVolume = masterVolume
         if !engine.isRunning {
             engine.prepare()
             try engine.start()
@@ -403,6 +419,8 @@ final class NativeAudioEngine {
             return
         }
         let channel = StreamChannel(id: id, displayName: relativeURL, source: source)
+        // 先配置 AVAudioSession 再挂载节点，避免首次 play() 切换 category 触发 ConfigurationChange 掐断引擎
+        try? configureAudioSessionIfNeeded()
         engine.attach(channel.playerNode)
         engine.attach(channel.varispeedNode)
         engine.connect(channel.playerNode, to: channel.varispeedNode, format: source.format)
@@ -448,12 +466,20 @@ final class NativeAudioEngine {
         }
         if !isHostPaused {
             channel.playerNode.play()
-            if let pendingFade = channel.pendingFadeIn {
-                channel.pendingFadeIn = nil
-                fadeChannel(id: id, toVolume: nil, fromZero: true, duration: pendingFade, stopOnFinish: false)
-            }
+            applyPendingFades(for: channel)
         } else {
             channel.isPausedByHost = true
+        }
+    }
+
+    private func applyPendingFades(for channel: StreamChannel) {
+        if let pendingTo = channel.pendingFadeTo {
+            channel.pendingFadeTo = nil
+            channel.pendingFadeIn = nil
+            fadeChannel(id: channel.id, toVolume: pendingTo.target, fromZero: false, duration: pendingTo.duration, stopOnFinish: false)
+        } else if let pendingFade = channel.pendingFadeIn {
+            channel.pendingFadeIn = nil
+            fadeChannel(id: channel.id, toVolume: nil, fromZero: true, duration: pendingFade, stopOnFinish: false)
         }
     }
     
@@ -486,6 +512,7 @@ final class NativeAudioEngine {
             engine.stop()
         }
         isEngineStarted = false
+        isSessionConfigured = false
         isHostPaused = false
     }
     
@@ -512,17 +539,28 @@ final class NativeAudioEngine {
         channel.playerNode.pan = clamped
     }
     
+    private func setMasterVolume(_ volume: Float) {
+        masterVolume = max(0, min(1, volume))
+        engine.mainMixerNode.outputVolume = masterVolume
+    }
+
     private func fadeChannel(id: Int, toVolume: Float?, fromZero: Bool, duration: Double, stopOnFinish: Bool) {
         guard let channel = channels[id] else { return }
-        // 若尚未开始播放，记录待执行的淡入，避免把 volume 提前置 0 后定时器直接退出导致永久静音
-        if !channel.isPlaying {
-            if fromZero && !stopOnFinish {
+        // 若尚未开始播放或宿主暂停中，记录待执行的淡入/目标音量渐变，避免被跳过导致永久静音（如 OcRam_Audio_EX）
+        if !channel.isPlaying || isHostPaused {
+            if let target = toVolume, !stopOnFinish {
+                channel.pendingFadeTo = (target: max(0, min(1, target)), duration: duration)
+                channel.pendingFadeIn = nil
+            } else if fromZero && !stopOnFinish {
                 channel.pendingFadeIn = duration
             }
             return
         }
         channel.cancelFade()
         let target = toVolume ?? channel.volume
+        if let explicitTarget = toVolume, !stopOnFinish {
+            channel.volume = max(0, min(1, explicitTarget))
+        }
         if duration <= 0.02 {
             channel.playerNode.volume = target
             if stopOnFinish { stopChannel(id: id) }
@@ -570,6 +608,7 @@ final class NativeAudioEngine {
             for channel in channels.values where channel.isPlaying && channel.isPausedByHost {
                 channel.isPausedByHost = false
                 channel.playerNode.play()
+                applyPendingFades(for: channel)
             }
         }
     }

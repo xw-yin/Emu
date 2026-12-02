@@ -98,7 +98,9 @@ int32_t emu_ogg_read_planar_float(EmuOggStream *stream, float * const *channelsO
 
 int32_t emu_ogg_seek(EmuOggStream *stream, uint32_t sampleOffset) {
     if (!stream || !stream->vorbis) return 0;
-    int ok = stb_vorbis_seek(stream->vorbis, sampleOffset);
+    int ok = (sampleOffset == 0)
+        ? stb_vorbis_seek_start(stream->vorbis)
+        : stb_vorbis_seek(stream->vorbis, sampleOffset);
     if (ok) {
         stream->currentSample = sampleOffset;
     }
