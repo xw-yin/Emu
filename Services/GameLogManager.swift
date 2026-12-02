@@ -75,7 +75,8 @@ final class GameLogManager: ObservableObject {
     private var lastWebKitTelemetryAt: Date?
     private var lastWebKitPhase: String?
     private var lastWebKitPhaseAt: Date?
-    private var recentCrashContext: [LogItem] = []
+    private var recentCrashAssets: [LogItem] = []
+    private var recentCrashIssues: [LogItem] = []
 
     func updateWebKitTelemetry(summary: String?, phase: String?) {
         pendingLock.lock()
@@ -101,7 +102,8 @@ final class GameLogManager: ObservableObject {
         lastWebKitTelemetryAt = nil
         lastWebKitPhase = nil
         lastWebKitPhaseAt = nil
-        recentCrashContext.removeAll()
+        recentCrashAssets.removeAll()
+        recentCrashIssues.removeAll()
     }
 
     func count(for level: LogItem.Level?) -> Int {
@@ -200,9 +202,13 @@ final class GameLogManager: ObservableObject {
         let item = LogItem(timestamp: Date(), level: level, message: message)
         pendingLock.lock()
         pendingLogs.append(item)
-        if Self.isCrashAsset(item) || Self.isCrashIssue(item) {
-            if recentCrashContext.count == 80 { recentCrashContext.removeFirst() }
-            recentCrashContext.append(LogItem(timestamp: item.timestamp, level: item.level, message: String(message.prefix(320))))
+        if Self.isCrashAsset(item) {
+            if recentCrashAssets.count == 5 { recentCrashAssets.removeFirst() }
+            recentCrashAssets.append(LogItem(timestamp: item.timestamp, level: level, message: String(message.prefix(320))))
+        }
+        if Self.isCrashIssue(item) {
+            if recentCrashIssues.count == 4 { recentCrashIssues.removeFirst() }
+            recentCrashIssues.append(LogItem(timestamp: item.timestamp, level: level, message: String(message.prefix(120))))
         }
         let token: UUID?
         if flushToken == nil { token = UUID(); flushToken = token }
@@ -266,14 +272,15 @@ final class GameLogManager: ObservableObject {
     /// WebKit WebContent 进程被终止时，汇总崩溃前的最后加载资源、内存警告和诊断线索
     func recordWebKitTermination(memoryWarningCount: Int, lastMemoryWarningAt: Date?, memoryLine: String) {
         pendingLock.lock()
-        let recent = recentCrashContext
+        let assets = recentCrashAssets
+        let issues = recentCrashIssues
         let webkitSummary = lastWebKitTelemetrySummary
         let webkitAt = lastWebKitTelemetryAt
         let webkitPhase = lastWebKitPhase
         let webkitPhaseAt = lastWebKitPhaseAt
         pendingLock.unlock()
-        let recentAssets = recent.filter(Self.isCrashAsset).suffix(5).map { "  · [\($0.level.tag)] \($0.message)" }
-        let recentIssues = recent.filter(Self.isCrashIssue).suffix(4).map { "  · [\($0.level.tag)] \($0.message.prefix(120))" }
+        let recentAssets = assets.map { "  · [\($0.level.tag)] \($0.message)" }
+        let recentIssues = issues.map { "  · [\($0.level.tag)] \($0.message)" }
 
         func age(_ date: Date?) -> String {
             date.map { String(format: "%.1fs 前", max(0, Date().timeIntervalSince($0))) } ?? "未知时间"

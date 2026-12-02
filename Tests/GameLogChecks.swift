@@ -90,8 +90,13 @@ struct GameLogChecks {
         let isolated = try await export(manager)
         precondition(!isolated.contains("queued old write"))
         manager.updateWebKitTelemetry(summary: "12 MiB", phase: "发射烟花")
+        manager.log("内存警告在贴图加载前", level: .warning)
+        for index in 0..<100 { manager.log("🎨 资源编号[\(index)]", level: .server) }
         manager.log("🎨 未批量写入的贴图", level: .server)
         manager.recordWebKitTermination(memoryWarningCount: 0, lastMemoryWarningAt: nil, memoryLine: "宿主内存")
+        precondition(manager.lastCrashSummary?.contains("内存警告在贴图加载前") == true)
+        precondition(manager.lastCrashSummary?.contains("资源编号[99]") == true)
+        precondition(manager.lastCrashSummary?.contains("资源编号[95]") == false)
         precondition(manager.lastCrashSummary?.contains("未批量写入的贴图") == true)
         precondition(manager.lastCrashSummary?.contains("12 MiB") == true)
         precondition(manager.lastCrashSummary?.contains("发射烟花") == true)
@@ -99,6 +104,7 @@ struct GameLogChecks {
         manager.recordWebKitTermination(memoryWarningCount: 0, lastMemoryWarningAt: nil, memoryLine: "宿主内存")
         precondition(manager.lastCrashSummary?.contains("12 MiB") == false)
         precondition(manager.lastCrashSummary?.contains("未批量写入的贴图") == false)
+        precondition(manager.lastCrashSummary?.contains("内存警告在贴图加载前") == false)
         withExtendedLifetime(observer) {}
         print("PASS: full log counts, lazy pages, complete export, filtering, concurrent producers and reset isolation")
     }

@@ -765,11 +765,15 @@ final class LocalGameServer: ObservableObject {
             sendResponse(connection: connection, statusCode: 304, headers: cacheHeaders, body: Data())
             return
         }
-        let adaptedNames = ["rpg_managers.js", "rmmz_managers.js", "drill_coreofglobalsave.js", "drill_eventmutiswitch.js", "drill_coreofactionsequence.js",
-                            "drill_dialogcharouterglow.js", "mpp_choiceex.js", "drill_titletiledgif.js"]
         let scriptName = targetFileURL.lastPathComponent.lowercased()
-        let installsRuntime = ["rpg_managers.js", "rmmz_managers.js", "drill_coreofglobalsave.js", "drill_eventmutiswitch.js", "yep_x_coreupdatesopt.js", "ocram_audio_ex.js"].contains(scriptName)
-        let needsAdapter = adaptedNames.contains(scriptName) || installsRuntime
+        let installsRuntime = [
+            "rpg_managers.js", "rmmz_managers.js", "drill_coreofglobalsave.js",
+            "drill_eventmutiswitch.js", "yep_x_coreupdatesopt.js", "ocram_audio_ex.js"
+        ].contains(scriptName)
+        let needsAdapter = installsRuntime || [
+            "drill_coreofactionsequence.js", "drill_dialogcharouterglow.js",
+            "mpp_choiceex.js", "drill_titletiledgif.js"
+        ].contains(scriptName)
         var fileData = Data()
         if needsAdapter {
             do { fileData = try coordinatedRead(targetFileURL) }
@@ -790,7 +794,7 @@ final class LocalGameServer: ObservableObject {
             fileData.append(Data("\n;window.__emuInstallRuntime && window.__emuInstallRuntime();\n".utf8))
         }
 
-        if targetFileURL.lastPathComponent.lowercased() == "drill_dialogcharouterglow.js",
+        if scriptName == "drill_dialogcharouterglow.js",
            var source = String(data: fileData, encoding: .utf8) {
             // This plugin version stores a one-based default as a zero-based index.
             // Match the known implementation exactly; leave other versions alone.
@@ -804,7 +808,7 @@ final class LocalGameServer: ObservableObject {
             }
         }
 
-        if targetFileURL.lastPathComponent.lowercased() == "mpp_choiceex.js",
+        if scriptName == "mpp_choiceex.js",
            let source = String(data: fileData, encoding: .utf8) {
             // MPP appends a synthetic cancel result after the visible commands.
             // That result has no Window_Command row and cannot be queried for enabled.
@@ -813,7 +817,7 @@ final class LocalGameServer: ObservableObject {
             fileData = Data(source.replacingOccurrences(of: broken, with: fixed).utf8)
         }
 
-        if targetFileURL.lastPathComponent.lowercased() == "drill_titletiledgif.js",
+        if scriptName == "drill_titletiledgif.js",
            var source = String(data: fileData, encoding: .utf8) {
             let preload = "this._drill_TTG_preloadTank.push( ImageManager.loadBitmap( temp_data['src_img_file'], src_img_list[j], temp_data['tint'], temp_data['smooth'] ) );"
             let create = "temp_sprite_data['src_bitmaps'].push( ImageManager.loadBitmap( temp_sprite_data['src_img_file'], temp_sprite_data['src_img'][j], temp_sprite_data['tint'], temp_sprite_data['smooth'] ) );"
@@ -831,7 +835,7 @@ final class LocalGameServer: ObservableObject {
             }
         }
 
-        if targetFileURL.lastPathComponent.lowercased() == "drill_coreofactionsequence.js",
+        if scriptName == "drill_coreofactionsequence.js",
            var source = String(data: fileData, encoding: .utf8) {
             // The uploaded project marks 41 action/state groups for preload
             // (about 3332 frames) and packs up to 1952 frames into a single

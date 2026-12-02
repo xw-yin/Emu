@@ -1073,7 +1073,14 @@
             if (now - lastTelemetryAt >= 1000) {
                 const d = sampleMemory();
                 const mapId = window.$gameMap?._mapId || 0;
-                const summary = `${rendererName()} | 估算 ~${d.webkitEstMiB} MiB | GPU纹理 ${d.gpuTextureCount}张(~${d.gpuTextureMiB} MiB) | FBO ${d.filterFboCount}个(~${d.filterFboMiB} MiB) | 画布 ${d.canvasCount}个(~${d.canvasPixelMiB} MiB)，其中染色 ${d.tintCanvasCount}张(~${d.tintCanvasMiB} MiB)，常见尺寸 ${d.commonCanvasSizes || '无'} | 贴图缓存 ${d.cachedImages}张(~${d.pixelMiB} MiB, 锁${d.reserved}) | 粒子 ${d.emitterCount}/${d.particleCount} | 字体 ${d.loadedFonts} | ${d.scene}(Map:${mapId})`;
+                const summary = [
+                    rendererName(), `估算 ~${d.webkitEstMiB} MiB`,
+                    `GPU纹理 ${d.gpuTextureCount}张(~${d.gpuTextureMiB} MiB)`,
+                    `FBO ${d.filterFboCount}个(~${d.filterFboMiB} MiB)`,
+                    `画布 ${d.canvasCount}个(~${d.canvasPixelMiB} MiB)，其中染色 ${d.tintCanvasCount}张(~${d.tintCanvasMiB} MiB)，常见尺寸 ${d.commonCanvasSizes || '无'}`,
+                    `贴图缓存 ${d.cachedImages}张(~${d.pixelMiB} MiB, 锁${d.reserved})`,
+                    `粒子 ${d.emitterCount}/${d.particleCount}`, `字体 ${d.loadedFonts}`, `${d.scene}(Map:${mapId})`
+                ].join(' | ');
                 if (lastExecutionPhase !== lastSentPhase) {
                     handler.postMessage({summary, phase: lastExecutionPhase});
                     lastPhaseAt = now;
@@ -1198,7 +1205,7 @@
     // MARK: - 动态内存管家：按代理占用分档调节加载与清理
     // WebKit 里没有 performance.memory，JS 读不到 WebContent 进程的真实占用，
     // 这里用代理指标：图片像素估算（__emuMemoryDiag）+ 音频 PCM 估算 +
-    // 原生侧每 5 秒喂进来的整机可用内存（window.__emuFreeMemoryMB）。
+    // 原生侧定期报告的宿主进程剩余配额（window.__emuFreeMemoryMB）。
     // 代理值不是真值，阈值按它定，实测后再调。
     let governorLastRun = 0;
     let governorBackoffUntil = 0;
@@ -1557,7 +1564,10 @@
             });
         }
 
-        // 7. 钳制 TRP_Particle 粒子并发上限、修复 applyCapacityLimit 0/0 NaN 漏洞并限制同帧齐射烟花数
+        installMapEffectLimits();
+    }
+
+    function installMapEffectLimits() {
         const MAX_GLOBAL_PARTICLES = 240;
         const MAX_EMITTER_PARTICLES = 60;
         const MAX_SUB_EMITTER_PARTICLES = 80;
@@ -1609,32 +1619,31 @@
         }
         if (window.ParticleEmitter?.prototype) {
             wrap(window.ParticleEmitter.prototype, 'start', original => function (...args) {
-                if (this._config) {
-                    if (!this._config.maxParticles || this._config.maxParticles > MAX_EMITTER_PARTICLES) {
-                        this._config.maxParticles = MAX_EMITTER_PARTICLES;
-                    }
-                    if (this._config.particlesPerWave > 6) {
-                        this._config.particlesPerWave = 6;
-                    }
+                const config = this._config;
+                if (config && (!config.maxParticles || config.maxParticles > MAX_EMITTER_PARTICLES || config.particlesPerWave > 6)) {
+                    // TRP shares database presets across emitters. Apply the budget to this instance.
+                    this._config = {...config, maxParticles: Math.min(config.maxParticles || MAX_EMITTER_PARTICLES, MAX_EMITTER_PARTICLES)};
+                    if (config.particlesPerWave > 6) this._config.particlesPerWave = 6;
                 }
                 return original.apply(this, args);
             });
         }
         const TrpEmitterProto = window.ParticleEmitter?.TRP_Emitter?.prototype;
-        if (TrpEmitterProto) {
-            // 修复 TRP_Emitter.applyCapacityLimit 在 _emitterLife===0 时 0/0=NaN 或 Infinity 导致粒子限容失效/死循环的底层 bug
-            wrap(TrpEmitterProto, 'applyCapacityLimit', original => function (...args) {
+        const EmitterExProto = window.ParticleEmitter?.TRP_EmitterEx?.prototype;
+        // SubEmitter overrides this method; the inherited wrapper alone misses its 0/0 path.
+        for (const proto of [TrpEmitterProto, EmitterExProto]) {
+            wrap(proto, 'applyCapacityLimit', original => function (...args) {
                 const target = Number(this._capacityTarget);
-                const hasTarget = Number.isFinite(target) && target > 0;
-                const natural = hasTarget && typeof this.naturalCapacity === 'function' ?
+                const hasTarget = Number.isFinite(target) && target >= 0;
+                const natural = typeof this.naturalCapacity === 'function' ?
                     Number(this.naturalCapacity(this._originalFrequency, this._originalParticlesPerWave)) : null;
                 const badRatio = natural !== null && (!(natural > 0) || !Number.isFinite(natural));
                 const result = badRatio ? undefined : original.apply(this, args);
                 const cap = MAX_EMITTER_PARTICLES;
                 const limit = Number(this.maxParticles);
                 const fallback = hasTarget ? target : Number(this._originalMaxParticles);
-                const count = !badRatio && Number.isFinite(limit) && limit > 0 ? limit : fallback;
-                this.maxParticles = Math.min(cap, Math.max(1, Math.ceil(Number.isFinite(count) && count > 0 ? count : cap)));
+                const count = !badRatio && Number.isFinite(limit) && limit >= 0 ? limit : fallback;
+                this.maxParticles = Number.isFinite(count) && count >= 0 ? Math.min(cap, Math.ceil(count)) : cap;
                 if (!(this._frequency > 0) || !Number.isFinite(this._frequency)) {
                     const originalFrequency = Number(this._originalFrequency);
                     this.frequency = Number.isFinite(originalFrequency) && originalFrequency > 0 ?
@@ -1643,7 +1652,6 @@
                 return result;
             });
         }
-        const EmitterExProto = window.ParticleEmitter?.TRP_EmitterEx?.prototype;
         if (EmitterExProto) {
             wrap(EmitterExProto, 'setSubEmitter', original => function (container, textures, config, ...rest) {
                 let safeConfig = config;

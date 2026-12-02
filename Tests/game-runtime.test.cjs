@@ -1300,7 +1300,8 @@ test('TRP_Particle maxParticles is clamped across saves, ParticleSystem.update(s
     function Game_Particle() { this.initialize(); }
     Game_Particle.prototype.initialize = function () { this.maxParticles = 100000; };
     Game_Particle.prototype.resetMaxParticles = function () { this.maxParticles = 0; };
-    function ParticleEmitter() { this._config = {maxParticles: 10000}; }
+    const sharedPreset = Object.freeze({maxParticles: 10000, particlesPerWave: 20});
+    function ParticleEmitter() { this._config = sharedPreset; }
     ParticleEmitter.prototype.start = function () { return this._config.maxParticles; };
     function TRP_EmitterEx() { this._subEmitters = []; }
     TRP_EmitterEx.prototype.setSubEmitter = function (container, textures, config) {
@@ -1331,11 +1332,45 @@ test('TRP_Particle maxParticles is clamped across saves, ParticleSystem.update(s
     assert.equal(ps._keys.length, 12, 'caps concurrent particle emitters to 12');
     const em = new env.ctx.ParticleEmitter();
     assert.equal(em.start(), 60);
+    assert.equal(em._config.particlesPerWave, 6);
+    assert.equal(new env.ctx.ParticleEmitter()._config, sharedPreset);
+    const smallPreset = Object.freeze({maxParticles: 8, particlesPerWave: 2});
+    em._config = smallPreset;
+    assert.equal(em.start(), 8);
+    assert.equal(em._config, smallPreset);
     // Sub-emitters (fw_kikus / fw_kiku flame1g + particle8 trails) are clamped to 80
     const ex = new TRP_EmitterEx();
     ex.setSubEmitter({}, [], {maxParticles: 10000});
     assert.equal(ex._subEmitters[0].maxParticles, 80);
     assert.equal(ex._subEmitters[0]._originalMaxParticles, 80);
+});
+
+test('TRP extended emitters enforce their budget across capacity changes and expired effects', () => {
+    const {ctx} = environment();
+    ctx.SceneManager = {};
+    class BaseEmitter {}
+    class ExtendedEmitter extends BaseEmitter {
+        naturalCapacity() { return this.capacity; }
+        applyCapacityLimit() {
+            this.calls++;
+            this.maxParticles = this.capacity * this.rate;
+            this.frequency = this._originalFrequency / (this.maxParticles / this.capacity);
+            return 'applied';
+        }
+        set frequency(value) { this._frequency = value; }
+    }
+    ctx.ParticleEmitter = {TRP_Emitter: BaseEmitter, TRP_EmitterEx: ExtendedEmitter};
+    ctx.__emuInstallRuntime();
+    const em = new ExtendedEmitter();
+    Object.assign(em, {calls: 0, capacity: 1000, rate: 0.5, _originalFrequency: 0.1});
+    assert.equal(em.applyCapacityLimit(), 'applied');
+    assert.equal(em.maxParticles, 60);
+    assert.equal(em._frequency, 0.2);
+    em._capacityTarget = em.capacity = 0;
+    em.applyCapacityLimit();
+    assert.equal(em.calls, 1, 'skip the plugin division by zero');
+    assert.equal(em.maxParticles, 0);
+    assert.ok(Number.isFinite(em._frequency));
 });
 
 test('YEP mobile heuristic permits automatic rendering while custom canvas policies retain their receiver', () => {
