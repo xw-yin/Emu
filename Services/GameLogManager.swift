@@ -71,6 +71,38 @@ final class GameLogManager: ObservableObject {
     private var pendingLogs: [LogItem] = []
     private let pendingLock = NSLock()
     private var flushToken: UUID?
+    private var lastWebKitTelemetrySummary: String?
+    private var lastWebKitTelemetryAt: Date?
+    private var lastWebKitPhase: String?
+    private var lastWebKitPhaseAt: Date?
+    private var recentCrashContext: [LogItem] = []
+
+    func updateWebKitTelemetry(summary: String?, phase: String?) {
+        pendingLock.lock()
+        if let summary, !summary.isEmpty {
+            lastWebKitTelemetrySummary = String(summary.prefix(1024))
+            lastWebKitTelemetryAt = Date()
+        }
+        if let phase, !phase.isEmpty {
+            lastWebKitPhase = String(phase.prefix(160))
+            lastWebKitPhaseAt = Date()
+        }
+        pendingLock.unlock()
+    }
+
+    func clearWebKitTelemetry() {
+        pendingLock.lock()
+        clearWebKitTelemetryLocked()
+        pendingLock.unlock()
+    }
+
+    private func clearWebKitTelemetryLocked() {
+        lastWebKitTelemetrySummary = nil
+        lastWebKitTelemetryAt = nil
+        lastWebKitPhase = nil
+        lastWebKitPhaseAt = nil
+        recentCrashContext.removeAll()
+    }
 
     func count(for level: LogItem.Level?) -> Int {
         level.map { batch.counts[$0, default: 0] } ?? batch.counts.values.reduce(0, +)
@@ -147,6 +179,7 @@ final class GameLogManager: ObservableObject {
         pendingLock.lock()
         flushToken = nil
         pendingLogs.removeAll()
+        clearWebKitTelemetryLocked()
         pendingLock.unlock()
         session = UUID()
         viewRevision = UUID()
@@ -167,6 +200,10 @@ final class GameLogManager: ObservableObject {
         let item = LogItem(timestamp: Date(), level: level, message: message)
         pendingLock.lock()
         pendingLogs.append(item)
+        if Self.isCrashAsset(item) || Self.isCrashIssue(item) {
+            if recentCrashContext.count == 80 { recentCrashContext.removeFirst() }
+            recentCrashContext.append(LogItem(timestamp: item.timestamp, level: item.level, message: String(message.prefix(320))))
+        }
         let token: UUID?
         if flushToken == nil { token = UUID(); flushToken = token }
         else { token = nil }
@@ -215,28 +252,50 @@ final class GameLogManager: ObservableObject {
 
     func formatTime(_ date: Date) -> String { timeFormatter.string(from: date) }
 
+    private static func isCrashAsset(_ item: LogItem) -> Bool {
+        item.message.hasPrefix("🎨") || item.message.hasPrefix("🎵") ||
+            item.message.hasPrefix("📜") || item.message.hasPrefix("📋") ||
+            item.message.hasPrefix("开始加载地图")
+    }
+
+    private static func isCrashIssue(_ item: LogItem) -> Bool {
+        item.level == .error || item.level == .warning || item.message.hasPrefix("[内存") ||
+            item.message.hasPrefix("[显存") || item.message.hasPrefix("[宿主内存")
+    }
+
     /// WebKit WebContent 进程被终止时，汇总崩溃前的最后加载资源、内存警告和诊断线索
     func recordWebKitTermination(memoryWarningCount: Int, lastMemoryWarningAt: Date?, memoryLine: String) {
-        let recent = batch.logs.suffix(80)
-        let recentAssets = recent.filter {
-            $0.message.hasPrefix("🎨") || $0.message.hasPrefix("🎵") ||
-            $0.message.hasPrefix("📜") || $0.message.hasPrefix("📋") ||
-            $0.message.contains("开始加载地图")
-        }.suffix(5).map { "  · [\($0.level.tag)] \($0.message)" }
+        pendingLock.lock()
+        let recent = recentCrashContext
+        let webkitSummary = lastWebKitTelemetrySummary
+        let webkitAt = lastWebKitTelemetryAt
+        let webkitPhase = lastWebKitPhase
+        let webkitPhaseAt = lastWebKitPhaseAt
+        pendingLock.unlock()
+        let recentAssets = recent.filter(Self.isCrashAsset).suffix(5).map { "  · [\($0.level.tag)] \($0.message)" }
+        let recentIssues = recent.filter(Self.isCrashIssue).suffix(4).map { "  · [\($0.level.tag)] \($0.message.prefix(120))" }
 
-        let recentIssues = recent.filter {
-            $0.level == .error || $0.level == .warning || $0.message.contains("[内存") || $0.message.contains("[显存")
-        }.suffix(4).map { "  · [\($0.level.tag)] \($0.message.prefix(120))" }
+        func age(_ date: Date?) -> String {
+            date.map { String(format: "%.1fs 前", max(0, Date().timeIntervalSince($0))) } ?? "未知时间"
+        }
 
         var lines: [String] = []
-        lines.append("可能原因：iOS WebKit 子进程因内存超限被 Jetsam 强杀（或渲染进程异常终止）")
+        lines.append("iOS 已终止 WebKit 游戏进程，系统回调未提供具体原因。以下是终止前的诊断线索。")
         if memoryWarningCount > 0 {
             let timeStr = lastMemoryWarningAt.map { formatTime($0) } ?? "未知"
             lines.append("系统内存警告：累计 \(memoryWarningCount) 次（最近 \(timeStr)）")
         } else {
-            lines.append("系统内存警告：未收到（常为单帧/解码瞬间内存尖峰直接触发 Jetsam 强杀）")
+            lines.append("系统内存警告：未收到")
         }
         lines.append(memoryLine)
+        if let webkitSummary {
+            lines.append("[WebKit 内部监控] \(webkitSummary)（采样于 \(age(webkitAt))）")
+        } else {
+            lines.append("[WebKit 内部监控] 尚未收到页面采样")
+        }
+        if let webkitPhase {
+            lines.append("最后收到的事件：\(webkitPhase)（\(age(webkitPhaseAt))）")
+        }
         if !recentAssets.isEmpty {
             lines.append("崩溃前最后加载：\n" + recentAssets.joined(separator: "\n"))
         }

@@ -447,6 +447,30 @@
         wrapped.__emuObserved = true;
         object[name] = wrapped;
     }
+
+    // Include detached canvases without keeping them alive.
+    const trackedCanvases = new Set();
+    const seenCanvasObjects = new WeakSet();
+    const maxTrackedCanvases = 4096;
+    function registerCanvas(el) {
+        if (!el || typeof WeakRef !== 'function' || seenCanvasObjects.has(el)) return;
+        seenCanvasObjects.add(el);
+        if (trackedCanvases.size >= maxTrackedCanvases) trackedCanvases.delete(trackedCanvases.values().next().value);
+        trackedCanvases.add(new WeakRef(el));
+    }
+    function hookCanvasCreation() {
+        const proto = window.Document?.prototype;
+        const target = proto && typeof proto.createElement === 'function' ? proto :
+            (document && typeof document.createElement === 'function' ? document : null);
+        if (!target) return;
+        wrap(target, 'createElement', original => function (tagName, ...rest) {
+            const el = original.call(this, tagName, ...rest);
+            if (typeof tagName === 'string' && tagName.toLowerCase() === 'canvas') {
+                registerCanvas(el);
+            }
+            return el;
+        });
+    }
     let viewportInstalled = false;
     let resizeTimer;
     let viewportSize = '';
@@ -499,16 +523,8 @@
         frameIntervals = [];
         const mean = samples.length ? samples.reduce((a, b) => a + b, 0) / samples.length : 0;
         const sorted = samples.slice().sort((a, b) => a - b);
-        const bitmaps = new Set();
-        for (const item of Object.values(window.ImageManager?._imageCache?._items || {})) {
-            if (item?.bitmap) bitmaps.add(item.bitmap);
-        }
-        let titleFrameCount = 0;
-        for (const data of window.SceneManager?._scene?._drill_TTG_dataTank || []) {
-            for (const bitmap of titleFrames.get(data)?.values() || []) { bitmaps.add(bitmap); titleFrameCount++; }
-        }
-        let pixels = 0;
-        for (const bitmap of bitmaps) pixels += (bitmap.width || 0) * (bitmap.height || 0) * 4;
+        let diag = null;
+        try { diag = sampleMemory(); } catch (_) {}
         return {
             fps: mean ? Math.round(1000 / mean) : 0,
             frameMs: Math.round(mean * 10) / 10,
@@ -516,8 +532,20 @@
             slowFrames: samples.filter(ms => ms > 50).length,
             scene: window.SceneManager?._scene?.constructor?.name || '未创建',
             renderer: window.Graphics?.isWebGL?.() ? 'WebGL' : 'Canvas/未知',
-            imageCount: bitmaps.size, titleFrameCount,
-            pixelMiB: Math.round(pixels / 1048576),
+            imageCount: diag?.cachedImages ?? 0, titleFrameCount: diag?.titleFrameCount ?? 0,
+            pixelMiB: diag?.pixelMiB ?? 0,
+            webkitEstMiB: diag?.webkitEstMiB ?? 0,
+            gpuTextureCount: diag?.gpuTextureCount ?? 0,
+            gpuTextureMiB: diag?.gpuTextureMiB ?? 0,
+            filterFboCount: diag?.filterFboCount ?? 0,
+            filterFboMiB: diag?.filterFboMiB ?? 0,
+            canvasCount: diag?.canvasCount ?? 0,
+            canvasMiB: diag?.canvasPixelMiB ?? 0,
+            reservedCount: diag?.reserved ?? 0,
+            emitterCount: diag?.emitterCount ?? 0,
+            particleCount: diag?.particleCount ?? 0,
+            loadedFonts: diag?.loadedFonts ?? 0,
+            webglContexts: diag?.webglContexts ?? 0,
             heapMiB: window.performance?.memory ? Math.round(window.performance.memory.usedJSHeapSize / 1048576) : null,
             pendingWrites: queues.size, paused: hostPaused
         };
@@ -779,13 +807,38 @@
 
     // MARK: - 深度显存与内存优化引擎 (iOS WebKit VRAM & Memory Guard)
     let lastPurgeAt = 0;
+    let lastExecutionPhase = '启动初始化';
+    let lastSentPhase = '';
+    let lastTelemetryAt = -Infinity;
+    let lastPhaseAt = -Infinity;
+    let memorySample = null;
+    let memorySampleAt = -Infinity;
+    const fireworksLaunching = new WeakSet();
+    const knownMainRendererMaskUpdates = new WeakSet();
+
+    function sampleMemory(fresh = false) {
+        const now = Date.now();
+        if (fresh || !memorySample || now - memorySampleAt >= 1000 || now < memorySampleAt) {
+            memorySample = window.__emuMemoryDiag();
+            memorySampleAt = now;
+        }
+        return memorySample;
+    }
+
+    function memoryRenderers() {
+        return new Set([
+            window.Graphics?._renderer,
+            window.Drill_LIl_Renderer?._drill_LIl_renderer,
+            window.Drill_CODM_Renderer?._drill_renderer
+        ]);
+    }
 
     window.__emuMemoryDiag = () => {
         const groups = new Map(), seen = new Set(), reservedBitmaps = new Set();
         // 图片缓存里的 Bitmap 背后那张 GPU 纹理：后面扫 PIXI 纹理缓存时
         // 见到同一张就跳过，只计插件自建、不在 ImageManager 里的那部分。
         const imageBaseTextures = new Set();
-        let count = 0, pending = 0, reserved = 0, pixels = 0;
+        let count = 0, pending = 0, reserved = 0, pixels = 0, imageOnlyPixels = 0;
         const add = (key, bitmap, reservation) => {
             if (bitmap && reservation && !reservedBitmaps.has(bitmap)) {
                 reservedBitmaps.add(bitmap);
@@ -797,8 +850,12 @@
             if (bitmap.isReady && !bitmap.isReady()) pending++;
             const size = (bitmap.width || 0) * (bitmap.height || 0) * 4;
             pixels += size;
+            // Some MV private properties are lazy getters that allocate on read.
+            const canvas = bitmap.__canvas || Object.getOwnPropertyDescriptor(bitmap, '_canvas')?.value;
+            if (canvas) registerCanvas(canvas);
+            if (!canvas || bitmap._image) imageOnlyPixels += size;
             try {
-                const base = bitmap.__baseTexture || bitmap._baseTexture;
+                const base = bitmap.__baseTexture || Object.getOwnPropertyDescriptor(bitmap, '_baseTexture')?.value;
                 if (base) imageBaseTextures.add(base);
             } catch (_) {}
             const folder = String(key).split('/').slice(0, -1).join('/') || '(其他)';
@@ -812,19 +869,77 @@
         for (const [key, bitmap] of Object.entries(window.ImageManager?._cache || {})) {
             if (typeof bitmap?.isReady === 'function') add(key, bitmap, false);
         }
-        // 上游新增：画布 backing store 与 PIXI 托管纹理数（只计数，不计入代理占用；
-        // 主画布是渲染目标、大小基本固定，真正能涨的是视频帧与插件自建纹理）。
+        let titleFrameCount = 0;
+        for (const data of window.SceneManager?._scene?._drill_TTG_dataTank || []) {
+            for (const bitmap of titleFrames.get(data)?.values() || []) {
+                add(data.src_img_file || 'img/titles1/', bitmap, false);
+                titleFrameCount++;
+            }
+        }
+        // 全量画布账本（包含 DOM 画布 + WeakRef 捕获的离屏 2D 画布，跳过已折叠为 1x1 的释放态画布）
         let canvasCount = 0, canvasPixels = 0;
         try {
+            const seenCanvases = new Set();
+            const collectCanvas = (c, fromDom) => {
+                if (!c || seenCanvases.has(c)) return;
+                seenCanvases.add(c);
+                const w = Number(c.width) || 0, h = Number(c.height) || 0;
+                if (fromDom || w > 1 || h > 1) {
+                    canvasCount++;
+                    canvasPixels += w * h * 4;
+                }
+            };
             if (typeof document?.querySelectorAll === 'function') {
-                const canvases = document.querySelectorAll('canvas');
-                canvasCount = canvases.length;
-                for (const c of canvases) canvasPixels += (c.width || 0) * (c.height || 0) * 4;
+                for (const c of document.querySelectorAll('canvas') || []) collectCanvas(c, true);
+            }
+            for (const ref of trackedCanvases) {
+                const c = ref.deref();
+                if (!c) { trackedCanvases.delete(ref); continue; }
+                collectCanvas(c, false);
             }
         } catch (_) {}
-        const managedTextures = window.Graphics?._renderer?.textureGC?._managedTextures?.length ?? null;
-        // 盲区 1：<video> 解码帧。烟花若是视频播的，这里才看得见；
-        // videoWidth/Height 是解码后尺寸，一帧按 w*h*4 估算。
+        // 扫描全部 PIXI WebGL 渲染器的真实 GPU 托管纹理（textureManager._managedTextures）与滤镜 FBO 池（filterManager.pool）
+        let webglContexts = 0, gpuTextureCount = 0, gpuTexturePixels = 0, filterFboCount = 0, filterFboPixels = 0;
+        const seenManagedTex = new Set(), seenFbo = new Set();
+        try {
+            for (const r of memoryRenderers()) {
+                if (!r) continue;
+                if (r.gl && (typeof r.gl.isContextLost !== 'function' || !r.gl.isContextLost())) webglContexts++;
+                const managed = r.textureManager?._managedTextures || r.textureGC?._managedTextures;
+                if (Array.isArray(managed)) {
+                    for (const tex of new Set(managed)) {
+                        if (!tex) continue;
+                        seenManagedTex.add(tex);
+                        gpuTextureCount++;
+                        const tw = Number(tex.realWidth || tex.width) || 0;
+                        const th = Number(tex.realHeight || tex.height) || 0;
+                        gpuTexturePixels += tw * th * 4;
+                    }
+                }
+                const fm = r.filterManager;
+                if (fm) {
+                    const addRenderTarget = (rt) => {
+                        if (!rt || rt === r.rootRenderTarget || seenFbo.has(rt)) return;
+                        seenFbo.add(rt);
+                        filterFboCount++;
+                        const res = Number(rt.resolution) || 1;
+                        const rw = (Number(rt.size?.width || rt.width) || 0) * res;
+                        const rh = (Number(rt.size?.height || rt.height) || 0) * res;
+                        filterFboPixels += rw * rh * 4;
+                    };
+                    for (const bucket of Object.values(fm.pool || {})) {
+                        if (Array.isArray(bucket)) for (const rt of bucket) addRenderTarget(rt);
+                    }
+                    if (Array.isArray(fm.filterData?.stack)) {
+                        for (let i = 1; i <= fm.filterData.index; i++) addRenderTarget(fm.filterData.stack[i]?.renderTarget);
+                    }
+                }
+            }
+        } catch (_) {}
+        const mainManaged = window.Graphics?._renderer?.textureManager?._managedTextures;
+        const managedTextures = Array.isArray(mainManaged) ? mainManaged.length :
+            (window.Graphics?._renderer?.textureGC?._managedTextures?.length ?? null);
+        // 盲区 1：<video> 解码帧
         let videoCount = 0, videoPlaying = 0, videoPixels = 0;
         const videos = [];
         try {
@@ -836,14 +951,11 @@
                 videos.push({paused: !!v.paused, w, h});
             }
         } catch (_) {}
-        // 盲区 2：插件自建的 GPU 纹理（粒子特效、插件自绘贴图等）。
-        // 只读扫描 PIXI 的纹理缓存，凡已在图片缓存里出现过的 BaseTexture
-        // 都跳过，避免同一张纹理在图片和 GPU 两头重复计；扫不到的 API
-        // 就按 0 计，绝不抛错——诊断每 2 秒会被管家调一次。
+        // 盲区 2：插件自建的 GPU 纹理（含 PIXI 缓存与不在 ImageManager 里的托管 WebGL 纹理/RenderTexture）
         let gpuExtraCount = 0, gpuExtraPixels = 0;
         try {
             const pixiUtils = window.PIXI?.utils;
-            const bases = [];
+            const bases = [...seenManagedTex];
             for (const tex of Object.values(pixiUtils?.TextureCache || {})) {
                 if (tex?.baseTexture) bases.push(tex.baseTexture);
             }
@@ -855,24 +967,87 @@
                 if (!base || seenBase.has(base) || imageBaseTextures.has(base)) continue;
                 seenBase.add(base);
                 gpuExtraCount++;
-                gpuExtraPixels += (Number(base.width) || 0) * (Number(base.height) || 0) * 4;
+                gpuExtraPixels += (Number(base.realWidth || base.width) || 0) * (Number(base.realHeight || base.height) || 0) * 4;
             }
         } catch (_) {}
+        // 粒子系统与 Web 字体计数
+        let emitterCount = 0, particleCount = 0, loadedFonts = 0;
+        try {
+            const scene = window.SceneManager?._scene;
+            const ps = scene?._particleSystem || scene?._spriteset?._particleSystem;
+            if (ps && Array.isArray(ps._keys)) {
+                emitterCount = ps._keys.length;
+                for (const k of ps._keys) {
+                    const em = ps._emitters?.[k];
+                    if (!em) continue;
+                    const count = typeof em.particleCount === 'function' ? em.particleCount() :
+                        em.particleCount ?? (typeof em._emitter?.particleTotalCount === 'function' ?
+                            em._emitter.particleTotalCount() : em._emitter?.particleCount);
+                    if (Number.isFinite(count)) particleCount += count;
+                }
+            }
+            loadedFonts = Number(document?.fonts?.size) || 0;
+        } catch (_) {}
+        const audio = audioMiB();
         const videoMiB = Math.round(videoPixels / 1048576);
         const gpuExtraMiB = Math.round(gpuExtraPixels / 1048576);
+        const gpuTextureMiB = Math.round(gpuTexturePixels / 1048576);
+        const filterFboMiB = Math.round(filterFboPixels / 1048576);
+        const webkitEstMiB = Math.round((imageOnlyPixels + canvasPixels + gpuTexturePixels + filterFboPixels + videoPixels) / 1048576 + audio);
         return {scene: window.SceneManager?._scene?.constructor?.name || '未知',
-            cachedImages: count, pending, reserved, pixelMiB: Math.round(pixels / 1048576),
-            audioMiB: Math.round(audioMiB()),
+            cachedImages: count, pending, reserved, titleFrameCount, pixelMiB: Math.round(pixels / 1048576),
+            audioMiB: Math.round(audio),
             managedTextures,
+            webglContexts,
+            gpuTextureCount, gpuTextureMiB,
+            filterFboCount, filterFboMiB,
             canvasCount,
             canvasPixelMiB: Math.round(canvasPixels / 1048576),
             videoCount, videoPlaying, videoMiB, videos,
             gpuExtraTextures: gpuExtraCount, gpuExtraMiB,
-            totalProxyMiB: Math.round((pixels + videoPixels + gpuExtraPixels) / 1048576),
-            scope: '图片缓存 + 视频帧 + 插件自建 GPU 纹理 + 画布；仍不含插件私有 CPU 引用，不代表进程总内存',
+            emitterCount, particleCount, loadedFonts,
+            webkitEstMiB,
+            totalProxyMiB: Math.round((pixels + videoPixels + gpuExtraPixels + filterFboPixels) / 1048576),
+            scope: '图片缓存 + 离屏画布 + GPU 托管纹理 + 滤镜 FBO + 视频帧；仍不含 JS 对象堆与字体解码表，不代表进程总内存',
             topFolders: [...groups.values()].sort((a, b) => b.bytes - a.bytes || b.count - a.count)
                 .slice(0, 8).map(g => ({folder: g.folder, count: g.count, pixelMiB: Math.round(g.bytes / 1048576)}))};
     };
+
+    function reportTelemetry(phase) {
+        if (phase) lastExecutionPhase = String(phase).slice(0, 140);
+        const handler = window.webkit?.messageHandlers?.emuTelemetry;
+        if (!handler) return;
+        const now = Date.now();
+        try {
+            if (now - lastTelemetryAt >= 1000) {
+                const d = sampleMemory();
+                const mapId = window.$gameMap?._mapId || 0;
+                const summary = `估算 ~${d.webkitEstMiB} MiB | GPU纹理 ${d.gpuTextureCount}张(~${d.gpuTextureMiB} MiB) | FBO ${d.filterFboCount}个(~${d.filterFboMiB} MiB) | 画布 ${d.canvasCount}个(~${d.canvasPixelMiB} MiB) | 贴图缓存 ${d.cachedImages}张(~${d.pixelMiB} MiB, 锁${d.reserved}) | 粒子 ${d.emitterCount}/${d.particleCount} | 字体 ${d.loadedFonts} | ${d.scene}(Map:${mapId})`;
+                if (lastExecutionPhase !== lastSentPhase) {
+                    handler.postMessage({summary, phase: lastExecutionPhase});
+                    lastPhaseAt = now;
+                    lastSentPhase = lastExecutionPhase;
+                } else {
+                    handler.postMessage({summary});
+                }
+                lastTelemetryAt = now;
+            } else if (lastExecutionPhase !== lastSentPhase && now - lastPhaseAt >= 100) {
+                handler.postMessage({phase: lastExecutionPhase});
+                lastPhaseAt = now;
+                lastSentPhase = lastExecutionPhase;
+            }
+        } catch (_) {}
+    }
+
+    function emptyFilterPools() {
+        for (const r of memoryRenderers()) {
+            try {
+                if (r?.filterManager && !r.filterManager.filterData && typeof r.filterManager.emptyPool === 'function') {
+                    r.filterManager.emptyPool();
+                }
+            } catch (_) {}
+        }
+    }
 
     // Cache eviction releases only our references; Bitmap internals may be
     // getter-only and textures can still be shared with live sprites.
@@ -884,20 +1059,29 @@
         let purgedCount = 0;
         let freedPixelEst = 0;
 
-        // 识别可以安全换出的临时场景素材 (严格保留核心系统 Window/Icon 等 UI)
+        // 识别可以安全换出的临时场景素材 (严格保留核心系统 Window/Icon 等 UI，新增清理巨型地图光影层 img/layers 与菜单/地图特效目录)
         const isTransientKey = (key) => {
             if (!key || typeof key !== 'string') return false;
-            if (key.includes('/system/') || key.includes('system/')) return false;
+            const lower = key.toLowerCase();
+            if (lower.includes('/system/') || lower.startsWith('system/') || lower.startsWith('img/system/')) return false;
             if (urgent) return true;
-            return key.includes('/tilesets/') || key.includes('tilesets/') ||
-                   key.includes('/parallaxes/') || key.includes('parallaxes/') ||
-                   key.includes('/battlebacks1/') || key.includes('battlebacks1/') ||
-                   key.includes('/battlebacks2/') || key.includes('battlebacks2/') ||
-                   key.includes('/animations/') || key.includes('animations/') ||
-                   key.includes('/titles1/') || key.includes('titles1/') ||
-                   key.includes('/titles2/') || key.includes('titles2/') ||
-                   key.includes('/pictures/') || key.includes('pictures/') ||
-                   key.toLowerCase().includes('special__actionseq');
+            return lower.includes('/tilesets/') || lower.startsWith('tilesets/') ||
+                   lower.includes('/parallaxes/') || lower.startsWith('parallaxes/') ||
+                   lower.includes('/layers/') || lower.startsWith('layers/') ||
+                   lower.includes('/battlebacks1/') || lower.startsWith('battlebacks1/') ||
+                   lower.includes('/battlebacks2/') || lower.startsWith('battlebacks2/') ||
+                   lower.includes('/animations/') || lower.startsWith('animations/') ||
+                   lower.includes('/titles1/') || lower.startsWith('titles1/') ||
+                   lower.includes('/titles2/') || lower.startsWith('titles2/') ||
+                   lower.includes('/pictures/') || lower.startsWith('pictures/') ||
+                   lower.includes('special__actionseq') ||
+                   lower.includes('special__dialogpic') ||
+                   lower.includes('special__boss') ||
+                   lower.includes('map__layer') ||
+                   lower.includes('map__illumination') ||
+                   lower.includes('menu__layer') ||
+                   lower.includes('menu__self') ||
+                   lower.includes('battle__ui');
         };
 
         // 1. MV 缓存: ImageManager._imageCache._items
@@ -937,8 +1121,9 @@
             }
         }
 
-        // 3. 收紧 MV 静态 Image 复用池、清理大存档内存正文并触发 PIXI 纹理垃圾收集 (Texture GC)
+        // 3. 收紧 MV 静态 Image 复用池、清空闲置滤镜 FBO 池、清理大存档内存正文并触发 PIXI 纹理垃圾收集 (Texture GC)
         trimReuseImagePool(urgent ? 0 : 8);
+        emptyFilterPools();
         trimSaveCache(urgent);
         const renderer = window.Graphics?._renderer;
         if (renderer?.textureGC && typeof renderer.textureGC.run === 'function') {
@@ -952,11 +1137,11 @@
     }
 
     window.__emuPurgeMemory = (urgent = false) => {
-        log('warning', '[内存诊断] 清理前: ' + JSON.stringify(window.__emuMemoryDiag()));
+        log('warning', '[内存诊断] 清理前: ' + JSON.stringify(sampleMemory(true)));
         releaseIdleAudioBuffers();
         try { window.stbvorbis?.terminateIdle?.(); } catch (_) {}
         purgeTransientImages(urgent);
-        log('info', '[内存诊断] 清理后: ' + JSON.stringify(window.__emuMemoryDiag()));
+        log('info', '[内存诊断] 清理后: ' + JSON.stringify(sampleMemory(true)));
     };
 
     // MARK: - 动态内存管家：按代理占用分档调节加载与清理
@@ -1027,16 +1212,16 @@
         if (!force && now < governorBackoffUntil) return null;
         governorLastRun = now;
         let diag = null;
-        try { diag = window.__emuMemoryDiag(); } catch (_) { return null; }
+        try { diag = sampleMemory(force); } catch (_) { return null; }
         if (!diag) return null;
         // 代理占用 = 图片缓存 + 视频帧 + 插件自建 GPU 纹理 + 音频 PCM。
         // 之前只算了图片 + 音频，烟花若是视频或插件粒子，管家全程绿档
         // 也看不见它——这就是 12 月 1 日复盘的那个盲区。
         const imageMiB = diag.pixelMiB || 0;
         const videoMiB = diag.videoMiB || 0;
-        const gpuMiB = diag.gpuExtraMiB || 0;
-        const audio = audioMiB();
-        const total = imageMiB + videoMiB + gpuMiB + audio;
+        const gpuMiB = (diag.gpuExtraMiB || 0) + (diag.filterFboMiB || 0);
+        const audio = diag.audioMiB || 0;
+        const total = Math.max(diag.webkitEstMiB || 0, imageMiB + videoMiB + gpuMiB + audio);
         // 注意：com.apple.developer.kernel.increased-memory-limit 仅对主 App 进程生效，
         // iOS WebKit WebContent 子进程仍有独立 Jetsam 上限，因此不可按主进程权限盲目翻倍阈值。
         // ImageCache.limit 单位为像素数（每像素 RGBA 4 字节，含 GPU 副本约 8 字节）。
@@ -1052,10 +1237,11 @@
                 }
                 window.ImageManager?._imageCache?._truncateCache?.();
                 trimReuseImagePool(8);
+                emptyFilterPools();
             } catch (_) {}
         };
-        const usage = '代理占用 ~' + Math.round(total) + 'MB（图片 ~' + Math.round(imageMiB) + 'MB，视频 ~' +
-            Math.round(videoMiB) + 'MB，插件 GPU 纹理 ~' + Math.round(gpuMiB) + 'MB，音频 ~' + Math.round(audio) + 'MB' +
+        const usage = '估算 ~' + Math.round(total) + 'MiB（图片 ~' + imageMiB + '，画布 ~' + (diag.canvasPixelMiB || 0) +
+            '，视频 ~' + videoMiB + '，GPU 纹理 ~' + (diag.gpuTextureMiB || 0) + '，滤镜 ~' + (diag.filterFboMiB || 0) + '，音频 ~' + audio +
             (freeMiB !== null ? '，宿主可用 ' + Math.round(freeMiB) + 'MB' : '') + '）';
         if (total < yellowAt && !freeLow) {
             // 回到绿档就把缓存上限恢复到安全档位（12M 像素 ≈ 48MB CPU）：
@@ -1082,8 +1268,8 @@
         tightenCache(4);
         try { window.Graphics?._renderer?.textureGC?.run?.(); } catch (_) {}
         let after = null;
-        try { after = window.__emuMemoryDiag(); } catch (_) {}
-        const afterTotal = after ? (after.totalProxyMiB || 0) + audioMiB() : null;
+        try { after = sampleMemory(true); } catch (_) {}
+        const afterTotal = after ? Math.max(after.webkitEstMiB || 0, (after.totalProxyMiB || 0) + (after.audioMiB || 0)) : null;
         if (afterTotal !== null && afterTotal >= redAt) {
             // 钉住了（场景/插件强引用），10 秒内不再动作，只记日志写明大头。
             governorBackoffUntil = now + 10000;
@@ -1305,8 +1491,7 @@
             });
         }
 
-        // 7. 钳制 TRP_Particle 粒子并发上限（含读档恢复的 $gameScreen._particle、主/子发射器上限与最大同时发射器数量）
-        // 避免烟花 9 联发 + kikusMulti 子发射器（flame1g/particle8）瞬间生成数万个 PIXI.Sprite 粒子打爆 iOS WebKit GPU/内存。
+        // 7. 钳制 TRP_Particle 粒子并发上限、修复 applyCapacityLimit 0/0 NaN 漏洞并限制同帧齐射烟花数
         const MAX_GLOBAL_PARTICLES = 240;
         const MAX_EMITTER_PARTICLES = 60;
         const MAX_SUB_EMITTER_PARTICLES = 80;
@@ -1358,10 +1543,38 @@
         }
         if (window.ParticleEmitter?.prototype) {
             wrap(window.ParticleEmitter.prototype, 'start', original => function (...args) {
-                if (this._config && (!this._config.maxParticles || this._config.maxParticles > MAX_EMITTER_PARTICLES)) {
-                    this._config.maxParticles = MAX_EMITTER_PARTICLES;
+                if (this._config) {
+                    if (!this._config.maxParticles || this._config.maxParticles > MAX_EMITTER_PARTICLES) {
+                        this._config.maxParticles = MAX_EMITTER_PARTICLES;
+                    }
+                    if (this._config.particlesPerWave > 6) {
+                        this._config.particlesPerWave = 6;
+                    }
                 }
                 return original.apply(this, args);
+            });
+        }
+        const TrpEmitterProto = window.ParticleEmitter?.TRP_Emitter?.prototype;
+        if (TrpEmitterProto) {
+            // 修复 TRP_Emitter.applyCapacityLimit 在 _emitterLife===0 时 0/0=NaN 或 Infinity 导致粒子限容失效/死循环的底层 bug
+            wrap(TrpEmitterProto, 'applyCapacityLimit', original => function (...args) {
+                const target = Number(this._capacityTarget);
+                const hasTarget = Number.isFinite(target) && target > 0;
+                const natural = hasTarget && typeof this.naturalCapacity === 'function' ?
+                    Number(this.naturalCapacity(this._originalFrequency, this._originalParticlesPerWave)) : null;
+                const badRatio = natural !== null && (!(natural > 0) || !Number.isFinite(natural));
+                const result = badRatio ? undefined : original.apply(this, args);
+                const cap = MAX_EMITTER_PARTICLES;
+                const limit = Number(this.maxParticles);
+                const fallback = hasTarget ? target : Number(this._originalMaxParticles);
+                const count = !badRatio && Number.isFinite(limit) && limit > 0 ? limit : fallback;
+                this.maxParticles = Math.min(cap, Math.max(1, Math.ceil(Number.isFinite(count) && count > 0 ? count : cap)));
+                if (!(this._frequency > 0) || !Number.isFinite(this._frequency)) {
+                    const originalFrequency = Number(this._originalFrequency);
+                    this.frequency = Number.isFinite(originalFrequency) && originalFrequency > 0 ?
+                        Math.max(0.016, originalFrequency) : 0.1;
+                }
+                return result;
             });
         }
         const EmitterExProto = window.ParticleEmitter?.TRP_EmitterEx?.prototype;
@@ -1385,22 +1598,123 @@
                 return result;
             });
         }
+        if (window.Game_Fireworks?.prototype) {
+            // opening1 默认单帧 9 发齐射并同时引爆 9 组 512x512 flare 叠加粒子，均匀抽稀至最多 5 发齐射，既保留全屏齐射观感又消除瞬时尖峰
+            wrap(window.Game_Fireworks.prototype, 'modeData', original => function (...args) {
+                const mode = original.apply(this, args);
+                if (!fireworksLaunching.has(this) || !mode?.launchAtSame ||
+                    !Array.isArray(mode.positions) || mode.positions.length <= 5) return mode;
+                const positions = Array.from({length: 5}, (_, i) =>
+                    mode.positions[Math.round(i * (mode.positions.length - 1) / 4)]);
+                return {...mode, positions};
+            });
+            wrap(window.Game_Fireworks.prototype, 'launch', original => function (...args) {
+                reportTelemetry('烟花发射: ' + (this._mode || 'auto'));
+                const alreadyLaunching = fireworksLaunching.has(this);
+                fireworksLaunching.add(this);
+                try { return original.apply(this, args); }
+                finally { if (!alreadyLaunching) fireworksLaunching.delete(this); }
+            });
+            wrap(window.Game_Fireworks.prototype, 'burst', original => function (data, ...rest) {
+                reportTelemetry('烟花绽放: ' + (data?.name || 'fw'));
+                return original.call(this, data, ...rest);
+            });
+        }
 
-        // 8. 钳制 PIXI BlurFilter 极端模糊半径与 pass 数（如模糊值 65 会分配超大离屏 FBO 纹理并跑 8 次全屏模糊）
+        // The known Drill stage draws through Graphics. Older versions use
+        // the private renderer, so defer its creation only for the known path.
+        const maskStage = window.Drill_CODM_MaskStage?.prototype;
+        const maskUpdate = maskStage?.drill_stage_updateRenderTexture;
+        if (typeof maskUpdate === 'function' && !maskUpdate.__emuObserved &&
+            /Graphics\._renderer\.render\(\s*this\._drill_CODM_layer\s*,\s*this\._drill_CODM_texture\s*\)/.test(
+                Function.prototype.toString.call(maskUpdate).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, '')
+            )) {
+            wrap(maskStage, 'drill_stage_updateRenderTexture', original => function (...args) {
+                const renderer = window.Graphics?._renderer;
+                if (!renderer) return original.apply(this, args);
+                const target = renderer._activeRenderTarget;
+                const last = renderer._lastObjectRendered;
+                const renderingToScreen = renderer.renderingToScreen;
+                const filters = renderer.filterManager;
+                const filterData = filters?.filterData;
+                try {
+                    return original.apply(this, args);
+                } finally {
+                    renderer._lastObjectRendered = last;
+                    if (typeof renderingToScreen === 'boolean') renderer.renderingToScreen = renderingToScreen;
+                    if (target && target !== renderer._activeRenderTarget) {
+                        renderer.bindRenderTarget?.(target);
+                    }
+                    if (filters) filters.filterData = filterData;
+                }
+            });
+            knownMainRendererMaskUpdates.add(maskStage.drill_stage_updateRenderTexture);
+        }
+        const maskRenderer = window.Drill_CODM_Renderer;
+        if (knownMainRendererMaskUpdates.has(maskStage?.drill_stage_updateRenderTexture) &&
+            typeof maskRenderer?.initialize === 'function' && typeof maskRenderer.drill_CODM_doRender === 'function') {
+            const initialize = maskRenderer.initialize;
+            wrap(maskRenderer, 'drill_CODM_doRender', original => function (sprite, ...args) {
+                if (sprite && !this._drill_renderer) initialize.call(this);
+                return original.call(this, sprite, ...args);
+            });
+            wrap(maskRenderer, 'initialize', original => function (...args) {
+                if (this._drill_renderer) return original.apply(this, args);
+            });
+            wrap(maskRenderer, 'update', original => function (...args) {
+                if (this._drill_renderer) return original.apply(this, args);
+            });
+        }
+        const maskMgr = window.Graphics?._renderer?.maskManager;
+        const maskMgrProto = window.PIXI?.MaskManager?.prototype || (maskMgr ? Object.getPrototypeOf(maskMgr) : null);
+        if (maskMgrProto && typeof maskMgrProto.pushSpriteMask === 'function' && typeof maskMgrProto.popSpriteMask === 'function') {
+            wrap(maskMgrProto, 'pushSpriteMask', original => function (target, maskData) {
+                if (!Array.isArray(this.__emuFilterAreaStack)) this.__emuFilterAreaStack = [];
+                const saved = {target, filterArea: target?.filterArea};
+                this.__emuFilterAreaStack.push(saved);
+                try { return original.call(this, target, maskData); }
+                catch (error) {
+                    this.__emuFilterAreaStack.pop();
+                    if (target) target.filterArea = saved.filterArea;
+                    throw error;
+                }
+            });
+            wrap(maskMgrProto, 'popSpriteMask', original => function (...args) {
+                const saved = Array.isArray(this.__emuFilterAreaStack) ? this.__emuFilterAreaStack.pop() : null;
+                try { return original.apply(this, args); }
+                finally { if (saved?.target) saved.target.filterArea = saved.filterArea; }
+            });
+        }
+
+        // 9. 钳制 PIXI BlurFilter 极端模糊半径、padding 与 pass 数（Drill_CoreOfFilter 在每帧写完 blur 后还会覆写浮点 quality）
         const BlurFilterProto = window.PIXI?.filters?.BlurFilter?.prototype;
         if (BlurFilterProto) {
             const blurDesc = Object.getOwnPropertyDescriptor(BlurFilterProto, 'blur');
-            if (blurDesc && blurDesc.configurable && !blurDesc.set?.__emuClamped) {
+            if (blurDesc?.configurable && typeof blurDesc.set === 'function' && !blurDesc.set.__emuClamped) {
                 const setter = function (v) {
-                    const clamped = Math.min(Number(v) || 0, 24);
+                    const clamped = Math.max(-16, Math.min(Number(v) || 0, 16));
+                    blurDesc.set.call(this, clamped);
+                    if (typeof this.padding === 'number' && this.padding > 16) this.padding = 16;
                     if (typeof this.quality === 'number' && this.quality > 2) this.quality = 2;
-                    if (blurDesc.set) blurDesc.set.call(this, clamped);
                 };
                 setter.__emuClamped = true;
                 Object.defineProperty(BlurFilterProto, 'blur', {
                     configurable: true,
                     get: blurDesc.get,
                     set: setter
+                });
+            }
+            const qualDesc = Object.getOwnPropertyDescriptor(BlurFilterProto, 'quality');
+            if (qualDesc?.configurable && typeof qualDesc.set === 'function' && !qualDesc.set.__emuClamped) {
+                const qSetter = function (v) {
+                    const q = Math.max(1, Math.min(2, Math.floor(Number(v) || 1)));
+                    qualDesc.set.call(this, q);
+                };
+                qSetter.__emuClamped = true;
+                Object.defineProperty(BlurFilterProto, 'quality', {
+                    configurable: true,
+                    get: qualDesc.get,
+                    set: qSetter
                 });
             }
         }
@@ -1717,6 +2031,7 @@
     }
 
     function install() {
+        hookCanvasCreation();
         wrap(window.Game_Event?.prototype, 'drill_EMS_setupMutiSwitch', original => function (...args) {
             // Legacy Drill EMS initializes only in the constructor, which JsonEx
             // does not rerun when restoring events from older saves.
@@ -1882,7 +2197,21 @@
         wrap(window.DataManager, 'loadMapData', original => function (id) {
             purgeTransientImages(false);
             log('info', '开始加载地图: ' + id);
+            reportTelemetry('加载地图 ' + id);
             return original.call(this, id);
+        });
+        // 崩溃前执行轨迹：插件指令 / 显示图片 / 公共事件
+        wrap(window.Game_Interpreter?.prototype, 'command356', original => function (...args) {
+            reportTelemetry('插件指令: ' + String(this._params?.[0] ?? ''));
+            return original.apply(this, args);
+        });
+        wrap(window.Game_Interpreter?.prototype, 'command231', original => function (...args) {
+            reportTelemetry('显示图片[' + this._params?.[0] + ']: ' + String(this._params?.[1] ?? ''));
+            return original.apply(this, args);
+        });
+        wrap(window.Game_Interpreter?.prototype, 'command117', original => function (...args) {
+            reportTelemetry('公共事件 ' + this._params?.[0]);
+            return original.apply(this, args);
         });
     }
     // The server calls this immediately after the core managers script executes,
@@ -1901,6 +2230,7 @@
         if (monitorStopped || hostPaused || document.hidden) return;
         install();
         memoryGovernor();
+        reportTelemetry(null);
         const manager = window.SceneManager;
         const scene = manager?._scene;
         const started = manager && (manager._sceneStarted === true ||

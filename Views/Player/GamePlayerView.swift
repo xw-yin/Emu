@@ -260,7 +260,7 @@ private struct GamePerformancePanel: View {
                     Button { visible = false } label: { Image(systemName: "xmark.circle.fill") }
                 }
                 Text(summary).textSelection(.enabled)
-                Text("像素占用为估算，不含纹理副本。\nWebKit 进程总内存：系统未开放。")
+                Text("iOS 沙盒未开放 WebContent 进程总内存；上方为引擎内部 GPU 纹理、离屏画布、FBO 与贴图实时账本。")
                     .font(.system(size: 10))
                     .foregroundStyle(.white.opacity(0.7))
             }
@@ -268,7 +268,7 @@ private struct GamePerformancePanel: View {
         .font(.system(size: 11, design: .monospaced))
         .foregroundStyle(.white)
         .padding(10)
-        .frame(width: minimized ? 80 : 240)
+        .frame(width: minimized ? 80 : 272)
         .background(Color.black.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
         .task {
             while !Task.isCancelled {
@@ -280,7 +280,7 @@ private struct GamePerformancePanel: View {
                             return String(describing: value)
                         }
                         fps = value("fps")
-                        summary = "循环 FPS: \(value("fps"))  帧间隔: \(value("frameMs"))ms\nP95: \(value("p95Ms"))ms  >50ms: \(value("slowFrames"))\n场景: \(value("scene"))\n渲染: \(value("renderer"))\n已统计图片: \(value("imageCount"))  标题帧: \(value("titleFrameCount"))\n像素估算: \(value("pixelMiB")) MiB\nJS 堆: \(value("heapMiB")) MiB\n待写存档: \(value("pendingWrites"))"
+                        summary = "循环 FPS: \(value("fps"))  帧间隔: \(value("frameMs"))ms\nP95: \(value("p95Ms"))ms  >50ms: \(value("slowFrames"))\n场景: \(value("scene")) (\(value("renderer")))\nWebKit 估算: ~\(value("webkitEstMiB")) MiB\nGPU 纹理: \(value("gpuTextureCount")) 张 (~\(value("gpuTextureMiB")) MiB)\n滤镜 FBO: \(value("filterFboCount")) 个 (~\(value("filterFboMiB")) MiB)\n画布(含离屏): \(value("canvasCount")) 个 (~\(value("canvasMiB")) MiB)\n贴图缓存: \(value("imageCount")) 张 (~\(value("pixelMiB")) MiB, 锁\(value("reservedCount")))\n粒子: \(value("emitterCount")) 发射器 / \(value("particleCount")) 粒子\n字体: \(value("loadedFonts")) 个  待写存档: \(value("pendingWrites"))"
                     }
                     try await Task.sleep(nanoseconds: 1_000_000_000)
                 } catch {

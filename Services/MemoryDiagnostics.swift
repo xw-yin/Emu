@@ -41,7 +41,7 @@ final class MemoryDiagnostics {
             let availStr = availableMemoryBytes > 0 ? String(format: "%.1f MB", availableMB) : "未知"
             let footStr = String(format: "%.1f MB", footprintMB)
             let totalStr = String(format: "%.0f MB", totalDeviceMB)
-            return "[内存诊断] \(limitTag)大内存特权 | 系统可用配额: \(availStr) | 物理内存占用: \(footStr) | 设备总物理内存: \(totalStr)"
+            return "[宿主内存] \(limitTag)大内存特权 | 宿主可用配额: \(availStr) | 宿主进程占用: \(footStr) | 设备总内存: \(totalStr)"
         }
     }
     

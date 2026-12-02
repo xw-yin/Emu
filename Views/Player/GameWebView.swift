@@ -163,6 +163,7 @@ struct GameWebView: UIViewRepresentable {
         
         configuration.userContentController.add(context.coordinator, name: "emuLog")
         configuration.userContentController.add(context.coordinator, name: "emuAudio")
+        configuration.userContentController.add(context.coordinator, name: "emuTelemetry")
         
         let webView = GameViewportWebView(frame: .zero, configuration: configuration)
         webView.backgroundColor = .black
@@ -209,6 +210,7 @@ struct GameWebView: UIViewRepresentable {
         uiView.navigationDelegate = nil
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "emuLog")
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "emuAudio")
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "emuTelemetry")
         NativeAudioEngine.shared.stopAll()
         NativeAudioEngine.shared.onEvent = nil
     }
@@ -318,6 +320,14 @@ struct GameWebView: UIViewRepresentable {
                 NativeAudioEngine.shared.handleMessage(dict)
                 return
             }
+            if message.name == "emuTelemetry", let dict = message.body as? [String: Any] {
+                guard message.frameInfo.isMainFrame, !parent.processTerminated else { return }
+                GameLogManager.shared.updateWebKitTelemetry(
+                    summary: dict["summary"] as? String,
+                    phase: dict["phase"] as? String
+                )
+                return
+            }
             if message.name == "emuLog", let dict = message.body as? [String: Any] {
                 let levelStr = dict["level"] as? String ?? "info"
                 let msg = dict["message"] as? String ?? ""
@@ -420,6 +430,9 @@ struct GameWebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             lastPaused = nil
+            GameLogManager.shared.clearWebKitTelemetry()
+            memoryWarningCount = 0
+            lastMemoryWarningAt = nil
             GameLogManager.shared.log("正在请求 index.html 网页入口...", level: .server)
         }
         

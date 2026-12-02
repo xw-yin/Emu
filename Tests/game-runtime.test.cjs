@@ -1337,3 +1337,136 @@ test('TRP_Particle maxParticles is clamped across saves, ParticleSystem.update(s
     assert.equal(ex._subEmitters[0].maxParticles, 80);
     assert.equal(ex._subEmitters[0]._originalMaxParticles, 80);
 });
+
+test('WebKit ledger counts GPU textures, filter FBOs and offscreen canvases, and streams telemetry breadcrumbs', () => {
+    const env = environment();
+    const telemetry = [];
+    env.ctx.webkit.messageHandlers.emuTelemetry = {postMessage: msg => telemetry.push(msg)};
+    env.ctx.SceneManager = {_scene: {constructor: {name: 'Scene_Map'}, _particleSystem: {
+        _keys: ['a'], _emitters: {a: {particleCount: () => 42}}}}};
+    env.ctx.__now = 10000;
+    vm.runInContext('Date.now = () => __now;', env.ctx);
+    env.ctx.document.createElement = () => ({width: 2048, height: 2048});
+    env.ctx.__emuInstallRuntime();
+    const offscreen = env.ctx.document.createElement('canvas');
+    const fbo = {size: {width: 1024, height: 1024}, resolution: 1};
+    env.ctx.Graphics = {_renderer: {
+        textureManager: {_managedTextures: [{realWidth: 512, realHeight: 512}, {realWidth: 2048, realHeight: 1024}]},
+        filterManager: {pool: {k: [fbo]}, filterData: null, emptyPool() { this.pool = {}; }}
+    }};
+    env.ctx.$gameMap = {_mapId: 433};
+    const d = env.ctx.__emuMemoryDiag();
+    assert.equal(d.gpuTextureCount, 2);
+    assert.equal(d.gpuTextureMiB, 9);
+    assert.equal(d.filterFboCount, 1);
+    assert.equal(d.filterFboMiB, 4);
+    assert.equal(d.canvasCount, 1);
+    assert.equal(d.canvasPixelMiB, 16);
+    assert.equal(d.particleCount, 42);
+    assert.ok(d.webkitEstMiB >= 13);
+    // Interpreter breadcrumbs reach native before a possible WebContent termination.
+    env.ctx.Game_Interpreter = function () {};
+    env.ctx.Game_Interpreter.prototype = {command356() { return true; }, command231() { return true; }, command117() { return true; }};
+    env.ctx.__emuInstallRuntime();
+    const interp = new env.ctx.Game_Interpreter();
+    interp._params = ['花火 start opening1'];
+    interp.command356();
+    assert.ok(telemetry.some(m => m.summary && /GPU纹理 2张/.test(m.summary) && /Map:433/.test(m.summary)));
+    assert.ok(telemetry.some(m => m.phase === '插件指令: 花火 start opening1'));
+    for (let i = 0; i < 60; i++) {
+        interp._params = ['next ' + i];
+        interp.command356();
+    }
+    assert.equal(telemetry.length, 1, 'a burst cannot flood the native bridge or resample memory');
+    env.ctx.__now += 100;
+    interp.command356();
+    assert.equal(telemetry.at(-1).phase, '插件指令: next 59');
+    // Idle filter FBO pools are emptied on purge.
+    env.ctx.__emuPurgeMemory(true);
+    assert.deepEqual(Object.keys(env.ctx.Graphics._renderer.filterManager.pool), []);
+    offscreen.width = 4096;
+    offscreen.height = 6144;
+    assert.equal(env.ctx.__emuMemoryGovernor(true).tier, 'yellow', 'offscreen backing stores contribute to the governor');
+});
+
+test('map effects defer the unused Drill renderer, restore render state, and bound blur and fireworks', () => {
+    const env = environment();
+    env.ctx.SceneManager = {run() {}};
+    let initialized = 0;
+    env.ctx.Drill_CODM_Renderer = {
+        initialize() { initialized++; this._drill_renderer = {render: () => 'private'}; },
+        update() {},
+        drill_CODM_doRender(sprite, texture) { return this._drill_renderer.render(sprite, texture); }
+    };
+    const previousTarget = {};
+    const previousFilters = {};
+    const renderer = {
+        _lastObjectRendered: 'stage', _activeRenderTarget: previousTarget, rootRenderTarget: {},
+        renderingToScreen: true, filterManager: {filterData: previousFilters},
+        bindRenderTarget(target) { this._activeRenderTarget = target; },
+        render() {
+            this._lastObjectRendered = 'maskLayer';
+            this._activeRenderTarget = {};
+            this.renderingToScreen = false;
+            this.filterManager.filterData = {};
+        }
+    };
+    env.ctx.Graphics = {_renderer: renderer};
+    function Drill_CODM_MaskStage() {}
+    Drill_CODM_MaskStage.prototype.drill_stage_updateRenderTexture = function () {
+        env.ctx.Graphics._renderer.render(this._drill_CODM_layer, this._drill_CODM_texture);
+    };
+    env.ctx.Drill_CODM_MaskStage = Drill_CODM_MaskStage;
+    function BlurFilter() { this._b = 0; this._q = 4; this.padding = 0; }
+    Object.defineProperty(BlurFilter.prototype, 'blur', {configurable: true,
+        get() { return this._b; }, set(v) { this._b = v; this.padding = v * 2; }});
+    Object.defineProperty(BlurFilter.prototype, 'quality', {configurable: true,
+        get() { return this._q; }, set(v) { this._q = v; }});
+    env.ctx.PIXI = {filters: {BlurFilter}, settings: {}};
+    function Game_Fireworks() { this._mode = 'opening1'; }
+    const mode = {launchAtSame: true, positions: ['1', '2', '3', '4', '5', '6', '7', '8', '9']};
+    Game_Fireworks.prototype.modeData = () => mode;
+    Game_Fireworks.prototype.launch = function () { return this.modeData().positions.length; };
+    Game_Fireworks.prototype.burst = function () {};
+    env.ctx.Game_Fireworks = Game_Fireworks;
+    function TRP_Emitter() {}
+    TRP_Emitter.prototype.naturalCapacity = () => 0;
+    TRP_Emitter.prototype.applyCapacityLimit = function () { this.maxParticles = NaN; };
+    Object.defineProperty(TRP_Emitter.prototype, 'frequency', {configurable: true,
+        get() { return this._frequency; }, set(v) { this._frequency = v; }});
+    env.ctx.ParticleEmitter = function () {};
+    env.ctx.ParticleEmitter.TRP_Emitter = TRP_Emitter;
+    env.ctx.__emuInstallRuntime();
+    env.ctx.Drill_CODM_Renderer.initialize();
+    assert.equal(initialized, 0);
+    new Drill_CODM_MaskStage().drill_stage_updateRenderTexture();
+    assert.equal(renderer._lastObjectRendered, 'stage');
+    assert.equal(renderer._activeRenderTarget, previousTarget);
+    assert.equal(renderer.renderingToScreen, true);
+    assert.equal(renderer.filterManager.filterData, previousFilters);
+    assert.equal(env.ctx.Drill_CODM_Renderer.drill_CODM_doRender({}), 'private');
+    assert.equal(initialized, 1, 'explicit private rendering still initializes its context');
+    const legacy = environment();
+    legacy.ctx.SceneManager = {};
+    legacy.ctx.Drill_CODM_MaskStage = function () {};
+    legacy.ctx.Drill_CODM_MaskStage.prototype.drill_stage_updateRenderTexture = function () {
+        /* Graphics._renderer.render(this._drill_CODM_layer, this._drill_CODM_texture); */
+        return 'legacy';
+    };
+    legacy.ctx.Drill_CODM_Renderer = {initialize: () => 'legacy init', drill_CODM_doRender() {}};
+    legacy.ctx.__emuInstallRuntime();
+    assert.equal(legacy.ctx.Drill_CODM_Renderer.initialize(), 'legacy init');
+    const blur = new BlurFilter();
+    blur.blur = 65;
+    blur.quality = 1.25;
+    assert.equal(blur.blur, 16);
+    assert.ok(blur.padding <= 16);
+    assert.equal(blur.quality, 1);
+    assert.equal(new Game_Fireworks().launch(), 5, 'opening1 9-shot salvo is thinned to 5');
+    assert.equal(mode.positions.length, 9, 'do not modify shared fireworks configuration');
+    const em = new TRP_Emitter();
+    em._capacityTarget = 10; em._originalFrequency = 0.05;
+    em.applyCapacityLimit();
+    assert.ok(Number.isFinite(em.maxParticles) && em.maxParticles >= 1);
+    assert.ok(em._frequency > 0);
+});
