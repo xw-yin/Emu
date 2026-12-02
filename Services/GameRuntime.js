@@ -869,7 +869,7 @@
             videoCount, videoPlaying, videoMiB, videos,
             gpuExtraTextures: gpuExtraCount, gpuExtraMiB,
             totalProxyMiB: Math.round((pixels + videoPixels + gpuExtraPixels) / 1048576),
-            scope: '图片缓存 + 视频帧 + 插件自建 GPU 纹理 + 画布；仍不含插件私有 CPU 引用和真实进程总内存',
+            scope: '图片缓存 + 视频帧 + 插件自建 GPU 纹理 + 画布；仍不含插件私有 CPU 引用，不代表进程总内存',
             topFolders: [...groups.values()].sort((a, b) => b.bytes - a.bytes || b.count - a.count)
                 .slice(0, 8).map(g => ({folder: g.folder, count: g.count, pixelMiB: Math.round(g.bytes / 1048576)}))};
     };
