@@ -1293,7 +1293,7 @@ test('native audio survives YEP_X_CoreUpdatesOpt overrides, proxies OcRam_Audio_
     assert.ok(audioMsgs.some(m => m.action === 'masterVolume' && m.value === 0.6));
 });
 
-test('TRP_Particle maxParticles is clamped across saves, ParticleSystem.update, and concurrent emitter cap', () => {
+test('TRP_Particle maxParticles is clamped across saves, ParticleSystem.update(scene), sub-emitters, and emitter cap', () => {
     const env = environment();
     env.ctx.SceneManager = {run() {}};
     env.ctx.DataManager = {extractSaveContents() { env.ctx.$gameScreen = {_particle: {maxParticles: 100000}}; }};
@@ -1302,8 +1302,13 @@ test('TRP_Particle maxParticles is clamped across saves, ParticleSystem.update, 
     Game_Particle.prototype.resetMaxParticles = function () { this.maxParticles = 0; };
     function ParticleEmitter() { this._config = {maxParticles: 10000}; }
     ParticleEmitter.prototype.start = function () { return this._config.maxParticles; };
+    function TRP_EmitterEx() { this._subEmitters = []; }
+    TRP_EmitterEx.prototype.setSubEmitter = function (container, textures, config) {
+        this._subEmitters.push({maxParticles: config.maxParticles, _originalMaxParticles: config.maxParticles});
+    };
+    ParticleEmitter.TRP_EmitterEx = TRP_EmitterEx;
     function ParticleSystem() { this._keys = []; this._emitters = {}; }
-    ParticleSystem.prototype.update = function (particle) { return particle.maxParticles; };
+    ParticleSystem.prototype.update = function () { return env.ctx.$gameScreen._particle.maxParticles; };
     ParticleSystem.prototype.createParticleEmitter = function (key) {
         this._keys.push(key);
         this._emitters[key] = {destroyed: false, destroy() { this.destroyed = true; }};
@@ -1318,11 +1323,17 @@ test('TRP_Particle maxParticles is clamped across saves, ParticleSystem.update, 
     // Simulate loading a save file with saved maxParticles=100000
     env.ctx.DataManager.extractSaveContents();
     assert.equal(env.ctx.$gameScreen._particle.maxParticles, 240);
+    // ParticleSystem.update receives scene (not particle), and must still clamp $gameScreen._particle
+    env.ctx.$gameScreen._particle.maxParticles = 100000;
     const ps = new env.ctx.ParticleSystem();
-    const staleParticle = {maxParticles: 100000};
-    assert.equal(ps.update(staleParticle), 240);
+    assert.equal(ps.update({name: 'Scene_Map'}), 240);
     for (let i = 0; i < 20; i++) ps.createParticleEmitter('fw_' + i);
-    assert.equal(ps._keys.length, 16, 'caps concurrent particle emitters to 16');
+    assert.equal(ps._keys.length, 12, 'caps concurrent particle emitters to 12');
     const em = new env.ctx.ParticleEmitter();
     assert.equal(em.start(), 60);
+    // Sub-emitters (fw_kikus / fw_kiku flame1g + particle8 trails) are clamped to 80
+    const ex = new TRP_EmitterEx();
+    ex.setSubEmitter({}, [], {maxParticles: 10000});
+    assert.equal(ex._subEmitters[0].maxParticles, 80);
+    assert.equal(ex._subEmitters[0]._originalMaxParticles, 80);
 });

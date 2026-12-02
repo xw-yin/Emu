@@ -1305,11 +1305,12 @@
             });
         }
 
-        // 7. 钳制 TRP_Particle 粒子并发上限（含读档恢复的 $gameScreen._particle、单发射器上限与最大同时发射器数量）
-        // 避免烟花 9 联发 + kikusMulti 等瞬间生成数十个发射器、数千个 512x512 叠加粒子打爆 iOS WebKit GPU/内存。
+        // 7. 钳制 TRP_Particle 粒子并发上限（含读档恢复的 $gameScreen._particle、主/子发射器上限与最大同时发射器数量）
+        // 避免烟花 9 联发 + kikusMulti 子发射器（flame1g/particle8）瞬间生成数万个 PIXI.Sprite 粒子打爆 iOS WebKit GPU/内存。
         const MAX_GLOBAL_PARTICLES = 240;
         const MAX_EMITTER_PARTICLES = 60;
-        const MAX_CONCURRENT_EMITTERS = 16;
+        const MAX_SUB_EMITTER_PARTICLES = 80;
+        const MAX_CONCURRENT_EMITTERS = 12;
         const clampParticleLimit = (gp) => {
             if (!gp || typeof gp !== 'object') return;
             if (!gp.maxParticles || gp.maxParticles <= 0 || gp.maxParticles > MAX_GLOBAL_PARTICLES) {
@@ -1337,16 +1338,17 @@
             });
         }
         if (window.ParticleSystem?.prototype) {
-            wrap(window.ParticleSystem.prototype, 'update', original => function (particle, ...rest) {
-                clampParticleLimit(particle);
-                return original.call(this, particle, ...rest);
+            // 注意：ParticleSystem.prototype.update(scene) 的参数是 scene，真正的 Game_Particle 在 $gameScreen._particle
+            wrap(window.ParticleSystem.prototype, 'update', original => function (scene, ...rest) {
+                clampParticleLimit(window.$gameScreen?._particle);
+                return original.call(this, scene, ...rest);
             });
             wrap(window.ParticleSystem.prototype, 'createParticleEmitter', original => function (key, data, scene) {
                 if (Array.isArray(this._keys) && this._keys.length >= MAX_CONCURRENT_EMITTERS) {
                     const oldestKey = this._keys[0];
                     const oldest = this._emitters?.[oldestKey];
                     if (oldest) {
-                        try { oldest.destroy?.(); } catch (_) {}
+                        try { oldest.destroy?.(true); } catch (_) {}
                         delete this._emitters[oldestKey];
                     }
                     this._keys.shift();
@@ -1360,6 +1362,27 @@
                     this._config.maxParticles = MAX_EMITTER_PARTICLES;
                 }
                 return original.apply(this, args);
+            });
+        }
+        const EmitterExProto = window.ParticleEmitter?.TRP_EmitterEx?.prototype;
+        if (EmitterExProto) {
+            wrap(EmitterExProto, 'setSubEmitter', original => function (container, textures, config, ...rest) {
+                let safeConfig = config;
+                if (config && typeof config === 'object' && (!config.maxParticles || config.maxParticles > MAX_SUB_EMITTER_PARTICLES)) {
+                    safeConfig = Object.assign({}, config, {maxParticles: MAX_SUB_EMITTER_PARTICLES});
+                }
+                const result = original.call(this, container, textures, safeConfig, ...rest);
+                if (Array.isArray(this._subEmitters)) {
+                    for (const sub of this._subEmitters) {
+                        if (sub && (!sub._originalMaxParticles || sub._originalMaxParticles > MAX_SUB_EMITTER_PARTICLES)) {
+                            sub._originalMaxParticles = MAX_SUB_EMITTER_PARTICLES;
+                        }
+                        if (sub && (!sub.maxParticles || sub.maxParticles > MAX_SUB_EMITTER_PARTICLES)) {
+                            sub.maxParticles = MAX_SUB_EMITTER_PARTICLES;
+                        }
+                    }
+                }
+                return result;
             });
         }
 
