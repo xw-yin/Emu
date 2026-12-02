@@ -1304,6 +1304,37 @@
                 return original.apply(this, args);
             });
         }
+
+        // 7. 钳制 TRP_Particle 粒子并发上限（部分游戏默认 maxParticles=100000，烟花等 9 联发子发射器会瞬间打爆 iOS WebKit GPU/内存）
+        const MAX_GLOBAL_PARTICLES = 500;
+        const MAX_EMITTER_PARTICLES = 250;
+        if (window.Game_Particle?.prototype) {
+            const clampParticleLimit = (gp) => {
+                if (!gp) return;
+                if (!gp.maxParticles || gp.maxParticles <= 0 || gp.maxParticles > MAX_GLOBAL_PARTICLES) {
+                    gp.maxParticles = MAX_GLOBAL_PARTICLES;
+                }
+            };
+            wrap(window.Game_Particle.prototype, 'initialize', original => function (...args) {
+                const res = original.apply(this, args);
+                clampParticleLimit(this);
+                return res;
+            });
+            wrap(window.Game_Particle.prototype, 'resetMaxParticles', original => function (...args) {
+                const res = original.apply(this, args);
+                clampParticleLimit(this);
+                return res;
+            });
+            clampParticleLimit(window.$gameScreen?._particle);
+        }
+        if (window.ParticleEmitter?.prototype) {
+            wrap(window.ParticleEmitter.prototype, 'start', original => function (...args) {
+                if (this._config && (!this._config.maxParticles || this._config.maxParticles > MAX_EMITTER_PARTICLES)) {
+                    this._config.maxParticles = MAX_EMITTER_PARTICLES;
+                }
+                return original.apply(this, args);
+            });
+        }
     }
 
     // MARK: - 原生流式音频代理（将 BGM / BGS / ME / Voice 彻底移出 WebKit，WebContent 音频内存归零）
