@@ -41,18 +41,20 @@ struct VirtualControllerOverlay: View {
     var body: some View {
         GeometryReader { proxy in
             let isPortrait = proxy.size.height > proxy.size.width
-            let safeLeading = max(12, proxy.safeAreaInsets.leading)
-            let safeTrailing = max(12, proxy.safeAreaInsets.trailing)
-            let safeBottom = max(12, proxy.safeAreaInsets.bottom)
+            let edgePadding: CGFloat = 4
             let dpadDiameter = 160 * CGFloat(controllerScale)
             let dpadHalf = dpadDiameter / 2
+            let minDpadX = dpadHalf + edgePadding
+            let maxDpadX = max(minDpadX, proxy.size.width - dpadHalf - edgePadding)
+            let minDpadY = max(proxy.safeAreaInsets.top + 64, dpadHalf + edgePadding)
+            let maxDpadY = max(minDpadY, proxy.size.height - dpadHalf - edgePadding)
             let dpadX = min(
-                max(safeLeading + dpadHalf, profile.dpadX(isPortrait: isPortrait) + dpadHalf),
-                max(safeLeading + dpadHalf, proxy.size.width - safeTrailing - dpadHalf)
+                max(minDpadX, profile.dpadX(isPortrait: isPortrait) + dpadHalf),
+                maxDpadX
             )
             let dpadY = min(
-                max(140, proxy.size.height - safeBottom - profile.dpadY(isPortrait: isPortrait) - dpadHalf),
-                max(140, proxy.size.height - safeBottom - dpadHalf)
+                max(minDpadY, proxy.size.height - profile.dpadY(isPortrait: isPortrait) - dpadHalf),
+                maxDpadY
             )
 
             ZStack {
@@ -109,8 +111,9 @@ struct VirtualControllerOverlay: View {
                         }
                         .accessibilityLabel(toolbarCollapsed ? "展开工具栏" : "折叠工具栏")
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.top, 10)
+                    .padding(.leading, max(16, proxy.safeAreaInsets.leading + 8))
+                    .padding(.trailing, max(16, proxy.safeAreaInsets.trailing + 8))
+                    .padding(.top, max(10, proxy.safeAreaInsets.top + 6))
                     
                     if isLayoutEditMode {
                         // 编辑模式提示栏
@@ -164,12 +167,16 @@ struct VirtualControllerOverlay: View {
                             .contentShape(Circle())
                             .gesture(DragGesture().onChanged { value in
                                 if dpadDragStart == nil {
-                                    dpadDragStart = CGPoint(x: profile.dpadX(isPortrait: isPortrait), y: profile.dpadY(isPortrait: isPortrait))
+                                    dpadDragStart = CGPoint(x: dpadX, y: dpadY)
                                 }
                                 guard let start = dpadDragStart else { return }
-                                let newX = min(max(0, start.x + value.translation.width), max(0, proxy.size.width - dpadDiameter - safeTrailing))
-                                let newY = min(max(0, start.y - value.translation.height), max(0, proxy.size.height - dpadDiameter - 150))
-                                profile.setDpad(x: newX, y: newY, isPortrait: isPortrait)
+                                let clampedX = min(max(minDpadX, start.x + value.translation.width), maxDpadX)
+                                let clampedY = min(max(minDpadY, start.y + value.translation.height), maxDpadY)
+                                profile.setDpad(
+                                    x: clampedX - dpadHalf,
+                                    y: proxy.size.height - clampedY - dpadHalf,
+                                    isPortrait: isPortrait
+                                )
                             }.onEnded { _ in
                                 dpadDragStart = nil
                                 KeyMappingManager.shared.saveProfile(profile, for: gameTitle)
@@ -226,20 +233,23 @@ struct VirtualControllerOverlay: View {
                 self.profile = KeyMappingManager.shared.loadProfile(for: gameTitle)
             }
         }
-        .ignoresSafeArea(.keyboard)
+        .ignoresSafeArea()
     }
     
     // MARK: - 渲染动态可拖拽按键
     @ViewBuilder
     private func renderDraggableButton(btn: Binding<CustomActionButton>, screenSize: CGSize, safeInsets: EdgeInsets, isPortrait: Bool) -> some View {
         let scale = CGFloat(controllerScale)
-        let marginX: CGFloat = max(34 * scale, safeInsets.trailing + 28 * scale)
-        let minX: CGFloat = max(34 * scale, safeInsets.leading + 28 * scale)
-        let marginBottom: CGFloat = max(34 * scale, safeInsets.bottom + 28 * scale)
+        let radius: CGFloat = 29 * scale
+        let edgePadding: CGFloat = 4
+        let minX: CGFloat = radius + edgePadding
+        let maxX: CGFloat = max(minX, screenSize.width - radius - edgePadding)
+        let minY: CGFloat = max(safeInsets.top + 56, radius + edgePadding)
+        let maxY: CGFloat = max(minY, screenSize.height - radius - edgePadding)
         let relX = btn.wrappedValue.xOffset(isPortrait: isPortrait)
         let relY = btn.wrappedValue.yOffset(isPortrait: isPortrait)
-        let posX = min(max(minX, screenSize.width - safeInsets.trailing + relX), max(minX, screenSize.width - marginX))
-        let posY = min(max(100, screenSize.height - safeInsets.bottom + relY), max(100, screenSize.height - marginBottom))
+        let posX = min(max(minX, screenSize.width + relX), maxX)
+        let posY = min(max(minY, screenSize.height + relY), maxY)
         
         ZStack {
             GlassActionButton(
@@ -273,11 +283,11 @@ struct VirtualControllerOverlay: View {
                     let id = btn.wrappedValue.id
                     if actionDragStart[id] == nil { actionDragStart[id] = CGPoint(x: posX, y: posY) }
                     guard let start = actionDragStart[id] else { return }
-                    let clampedX = min(max(minX, start.x + value.translation.width), max(minX, screenSize.width - marginX))
-                    let clampedY = min(max(100, start.y + value.translation.height), max(100, screenSize.height - marginBottom))
+                    let clampedX = min(max(minX, start.x + value.translation.width), maxX)
+                    let clampedY = min(max(minY, start.y + value.translation.height), maxY)
                     btn.wrappedValue.setOffset(
-                        x: clampedX - (screenSize.width - safeInsets.trailing),
-                        y: clampedY - (screenSize.height - safeInsets.bottom),
+                        x: clampedX - screenSize.width,
+                        y: clampedY - screenSize.height,
                         isPortrait: isPortrait
                     )
                 }
