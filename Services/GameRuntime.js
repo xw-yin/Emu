@@ -451,6 +451,49 @@
     // Include detached canvases without keeping them alive.
     const trackedCanvases = new Set();
     const seenCanvasObjects = new WeakSet();
+    const tintCanvases = new WeakSet();
+    const particlePalettes = new WeakMap();
+    // YEP's desktop optimization defaults all mobile devices to Canvas. Let
+    // PIXI auto-detect only for the stock MV predicate. Honor plugin overrides.
+    window.__emuPreferMVCanvas = manager => {
+        const policy = manager.shouldUseCanvasRenderer;
+        if (/^function\s*\(\s*\)\s*\{\s*return\s+Utils\.isMobileDevice\(\)\s*;?\s*\}$/.test(Function.prototype.toString.call(policy))) {
+            return false;
+        }
+        return policy.call(manager);
+    };
+
+    function particleTint(texture, color) {
+        let palette = particlePalettes.get(texture);
+        if (!palette) {
+            palette = [];
+            particlePalettes.set(texture, palette);
+        }
+        // PIXI 4 caches a full frame for every distinct tint on each texture.
+        // Reserve palette entries for visibly different colors during a gradient.
+        const frame = texture._frame;
+        const resolution = texture.baseTexture?.resolution || 1;
+        const bytes = Math.max(1, frame.width * frame.height * resolution * resolution * 4);
+        const limit = Math.max(1, Math.min(32, Math.floor(8 * 1048576 / bytes)));
+        let nearest = color, distance = Infinity;
+        for (const entry of palette) {
+            const dr = (entry >> 16 & 255) - (color >> 16 & 255);
+            const dg = (entry >> 8 & 255) - (color >> 8 & 255);
+            const db = (entry & 255) - (color & 255);
+            const delta = dr * dr + dg * dg + db * db;
+            if (delta < distance) { distance = delta; nearest = entry; }
+        }
+        if (distance <= 24 * 24 || palette.length >= limit) return nearest;
+        palette.push(color);
+        return color;
+    }
+
+    function rendererName() {
+        const renderer = window.Graphics?._renderer;
+        if (!renderer) return '未初始化';
+        if (renderer.gl || window.Graphics.isWebGL?.()) return 'WebGL';
+        return renderer.context ? 'Canvas' : '未知';
+    }
     const maxTrackedCanvases = 4096;
     function registerCanvas(el) {
         if (!el || typeof WeakRef !== 'function' || seenCanvasObjects.has(el)) return;
@@ -531,7 +574,7 @@
             p95Ms: Math.round((sorted[Math.max(0, Math.ceil(sorted.length * 0.95) - 1)] || 0) * 10) / 10,
             slowFrames: samples.filter(ms => ms > 50).length,
             scene: window.SceneManager?._scene?.constructor?.name || '未创建',
-            renderer: window.Graphics?.isWebGL?.() ? 'WebGL' : 'Canvas/未知',
+            renderer: rendererName(),
             imageCount: diag?.cachedImages ?? 0, titleFrameCount: diag?.titleFrameCount ?? 0,
             pixelMiB: diag?.pixelMiB ?? 0,
             webkitEstMiB: diag?.webkitEstMiB ?? 0,
@@ -877,7 +920,8 @@
             }
         }
         // 全量画布账本（包含 DOM 画布 + WeakRef 捕获的离屏 2D 画布，跳过已折叠为 1x1 的释放态画布）
-        let canvasCount = 0, canvasPixels = 0;
+        let canvasCount = 0, canvasPixels = 0, tintCanvasBytes = 0, tintCanvasCount = 0;
+        const canvasSizes = new Map();
         try {
             const seenCanvases = new Set();
             const collectCanvas = (c, fromDom) => {
@@ -886,7 +930,11 @@
                 const w = Number(c.width) || 0, h = Number(c.height) || 0;
                 if (fromDom || w > 1 || h > 1) {
                     canvasCount++;
-                    canvasPixels += w * h * 4;
+                    const bytes = w * h * 4;
+                    canvasPixels += bytes;
+                    const size = w + '×' + h;
+                    canvasSizes.set(size, (canvasSizes.get(size) || 0) + 1);
+                    if (tintCanvases.has(c)) { tintCanvasCount++; tintCanvasBytes += bytes; }
                 }
             };
             if (typeof document?.querySelectorAll === 'function') {
@@ -1003,6 +1051,9 @@
             filterFboCount, filterFboMiB,
             canvasCount,
             canvasPixelMiB: Math.round(canvasPixels / 1048576),
+            tintCanvasCount, tintCanvasMiB: Math.round(tintCanvasBytes / 1048576),
+            commonCanvasSizes: [...canvasSizes].sort((a, b) => b[1] - a[1]).slice(0, 3)
+                .map(([size, count]) => size + ' ' + count + '张').join('、'),
             videoCount, videoPlaying, videoMiB, videos,
             gpuExtraTextures: gpuExtraCount, gpuExtraMiB,
             emitterCount, particleCount, loadedFonts,
@@ -1022,7 +1073,7 @@
             if (now - lastTelemetryAt >= 1000) {
                 const d = sampleMemory();
                 const mapId = window.$gameMap?._mapId || 0;
-                const summary = `估算 ~${d.webkitEstMiB} MiB | GPU纹理 ${d.gpuTextureCount}张(~${d.gpuTextureMiB} MiB) | FBO ${d.filterFboCount}个(~${d.filterFboMiB} MiB) | 画布 ${d.canvasCount}个(~${d.canvasPixelMiB} MiB) | 贴图缓存 ${d.cachedImages}张(~${d.pixelMiB} MiB, 锁${d.reserved}) | 粒子 ${d.emitterCount}/${d.particleCount} | 字体 ${d.loadedFonts} | ${d.scene}(Map:${mapId})`;
+                const summary = `${rendererName()} | 估算 ~${d.webkitEstMiB} MiB | GPU纹理 ${d.gpuTextureCount}张(~${d.gpuTextureMiB} MiB) | FBO ${d.filterFboCount}个(~${d.filterFboMiB} MiB) | 画布 ${d.canvasCount}个(~${d.canvasPixelMiB} MiB)，其中染色 ${d.tintCanvasCount}张(~${d.tintCanvasMiB} MiB)，常见尺寸 ${d.commonCanvasSizes || '无'} | 贴图缓存 ${d.cachedImages}张(~${d.pixelMiB} MiB, 锁${d.reserved}) | 粒子 ${d.emitterCount}/${d.particleCount} | 字体 ${d.loadedFonts} | ${d.scene}(Map:${mapId})`;
                 if (lastExecutionPhase !== lastSentPhase) {
                     handler.postMessage({summary, phase: lastExecutionPhase});
                     lastPhaseAt = now;
@@ -1277,7 +1328,8 @@
                 .map(f => f.folder + ' ~' + f.pixelMiB + 'MB').join('、');
             const pinnedExtra = '视频 ~' + (after.videoMiB || 0) + 'MB（' + (after.videoPlaying || 0) + ' 个在播）' +
                 '、插件 GPU 纹理 ~' + (after.gpuExtraMiB || 0) + 'MB（' + (after.gpuExtraTextures || 0) + ' 张）';
-            log('warning', '[内存管家] 红档：清理后代理占用仍 ~' + Math.round(afterTotal) + 'MB，10 秒内不再动作；钉住的大头：' + (pinned || '未知') + '；' + pinnedExtra);
+            log('warning', '[内存管家] 红档：清理后估算 ~' + Math.round(afterTotal) + 'MiB，画布 ~' + after.canvasPixelMiB +
+                'MiB（含染色 ~' + after.tintCanvasMiB + 'MiB），10 秒后再清理；贴图缓存目录：' + (pinned || '无') + '；' + pinnedExtra);
         } else {
             log('warning', '[内存管家] 红档：' + usage + '，已放掉 ' + releasedAudio + ' 个闲置音频 buffer 并收紧缓存上限');
         }
@@ -1290,6 +1342,20 @@
         // Each wrap is idempotent; retry missing hooks instead of marking the
         // whole optimizer complete as soon as SceneManager exists.
         if (!window.SceneManager) return;
+
+        wrap(window.PIXI?.CanvasTinter, 'getTintedTexture', original => function (sprite, color, ...rest) {
+            const Particle = window.PIXI.particles?.Particle;
+            const texture = sprite?._texture;
+            if (typeof Particle === 'function' && sprite instanceof Particle && texture?._frame) {
+                color = particleTint(texture, color);
+            }
+            const surface = original.call(this, sprite, color, ...rest);
+            if (typeof surface?.getContext === 'function') {
+                tintCanvases.add(surface);
+                registerCanvas(surface);
+            }
+            return surface;
+        });
 
         // 1. 场景结束切换边界 (例如从地图切到战斗、或进出菜单)
         wrap(window.SceneManager, 'onSceneTerminate', original => function (...args) {

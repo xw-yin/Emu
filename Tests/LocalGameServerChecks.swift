@@ -115,6 +115,12 @@ struct LocalGameServerChecks {
                     "Provider coordination must not stall save reads (\(saveLatency)s)")
         let (script, _) = try await request("/js/rpg_managers.js")
         try require(String(decoding: script, as: UTF8.self).contains("window.__emuInstallRuntime"), "Manager hook must execute before main.js")
+        let selector = "if (explicitCanvas) { useCanvas(); } else if (this.shouldUseCanvasRenderer()) { useCanvas(); }"
+        try Data(selector.utf8).write(to: root.appendingPathComponent("js/YEP_X_CoreUpdatesOpt.js"))
+        let (yep, _) = try await request("/js/YEP_X_CoreUpdatesOpt.js")
+        let yepText = String(decoding: yep, as: UTF8.self)
+        try require(yepText.contains("if (explicitCanvas)") && yepText.contains("window.__emuPreferMVCanvas(this)") &&
+                    yepText.contains("window.__emuInstallRuntime"), "Serve adapted YEP source and runtime footer together")
         try Data("// global save plugin".utf8).write(to: root.appendingPathComponent("js/Drill_CoreOfGlobalSave.js"))
         let (drill, _) = try await request("/js/Drill_CoreOfGlobalSave.js")
         try require(String(decoding: drill, as: UTF8.self).contains("window.__emuInstallRuntime"), "Drill bridge before title plugins")

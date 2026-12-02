@@ -767,7 +767,9 @@ final class LocalGameServer: ObservableObject {
         }
         let adaptedNames = ["rpg_managers.js", "rmmz_managers.js", "drill_coreofglobalsave.js", "drill_eventmutiswitch.js", "drill_coreofactionsequence.js",
                             "drill_dialogcharouterglow.js", "mpp_choiceex.js", "drill_titletiledgif.js"]
-        let needsAdapter = adaptedNames.contains(targetFileURL.lastPathComponent.lowercased())
+        let scriptName = targetFileURL.lastPathComponent.lowercased()
+        let installsRuntime = ["rpg_managers.js", "rmmz_managers.js", "drill_coreofglobalsave.js", "drill_eventmutiswitch.js", "yep_x_coreupdatesopt.js", "ocram_audio_ex.js"].contains(scriptName)
+        let needsAdapter = adaptedNames.contains(scriptName) || installsRuntime
         var fileData = Data()
         if needsAdapter {
             do { fileData = try coordinatedRead(targetFileURL) }
@@ -778,7 +780,13 @@ final class LocalGameServer: ObservableObject {
         }
 
         // Install synchronously after the managers and core audio/update plugins are defined.
-        if ["rpg_managers.js", "rmmz_managers.js", "drill_coreofglobalsave.js", "drill_eventmutiswitch.js", "yep_x_coreupdatesopt.js", "ocram_audio_ex.js"].contains(targetFileURL.lastPathComponent.lowercased()) {
+        if scriptName == "yep_x_coreupdatesopt.js", let source = String(data: fileData, encoding: .utf8) {
+            // Keep YEP's explicit canvas/webgl switches and custom renderer policies.
+            let condition = "else if (this.shouldUseCanvasRenderer()) {"
+            let adapted = "else if (window.__emuPreferMVCanvas ? window.__emuPreferMVCanvas(this) : this.shouldUseCanvasRenderer()) {"
+            fileData = Data(source.replacingOccurrences(of: condition, with: adapted).utf8)
+        }
+        if installsRuntime {
             fileData.append(Data("\n;window.__emuInstallRuntime && window.__emuInstallRuntime();\n".utf8))
         }
 

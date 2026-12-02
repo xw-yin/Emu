@@ -1338,6 +1338,44 @@ test('TRP_Particle maxParticles is clamped across saves, ParticleSystem.update(s
     assert.equal(ex._subEmitters[0]._originalMaxParticles, 80);
 });
 
+test('YEP mobile heuristic permits automatic rendering while custom canvas policies retain their receiver', () => {
+    const {ctx} = environment();
+    ctx.Utils = {isMobileDevice: () => true};
+    const stock = vm.runInContext('(function() { return Utils.isMobileDevice(); })', ctx);
+    assert.equal(ctx.__emuPreferMVCanvas({shouldUseCanvasRenderer: stock}), false);
+    const manager = {forceCanvas: true, shouldUseCanvasRenderer() { return this.forceCanvas; }};
+    assert.equal(ctx.__emuPreferMVCanvas(manager), true);
+    manager.forceCanvas = false;
+    assert.equal(ctx.__emuPreferMVCanvas(manager), false);
+});
+
+test('Canvas particle gradients have bounded tint variants and the ledger counts shared surfaces once', () => {
+    const {ctx} = environment();
+    class Particle {}
+    const tinter = {getTintedTexture(sprite, color) {
+        const cache = sprite._texture.tintCache;
+        if (!cache.has(color)) cache.set(color, ctx.document.createElement('canvas'));
+        return cache.get(color);
+    }};
+    ctx.PIXI = {CanvasTinter: tinter, particles: {Particle}};
+    ctx.SceneManager = {};
+    ctx.document.createElement = () => ({width: 512, height: 512, getContext() {}});
+    ctx.__emuInstallRuntime();
+    const p = new Particle();
+    p._texture = {_frame: {width: 512, height: 512}, tintCache: new Map()};
+    for (let green = 0; green < 256; green++) tinter.getTintedTexture(p, green << 8);
+    const n = p._texture.tintCache.size;
+    assert.ok(n > 1 && n <= 8);
+    const d = ctx.__emuMemoryDiag();
+    assert.equal(d.canvasCount, n);
+    assert.equal(d.tintCanvasCount, n);
+    assert.equal(d.tintCanvasMiB, n);
+    assert.match(d.commonCanvasSizes, /512×512/);
+    const normal = {_texture: {_frame: p._texture._frame, tintCache: new Map()}};
+    for (let green = 0; green < 256; green++) tinter.getTintedTexture(normal, green << 8);
+    assert.equal(normal._texture.tintCache.size, 256);
+});
+
 test('WebKit ledger counts GPU textures, filter FBOs and offscreen canvases, and streams telemetry breadcrumbs', () => {
     const env = environment();
     const telemetry = [];
