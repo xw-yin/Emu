@@ -14,6 +14,14 @@ struct LocalGameServerChecks {
         if !condition { throw NSError(domain: "ServerChecks", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
     }
 
+    static func waitForDisk(_ message: String, until ready: () -> Bool) async throws {
+        for _ in 0..<200 {
+            if ready() { return }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        try require(ready(), message)
+    }
+
     @MainActor
     static func waitForServer(_ server: LocalGameServer) async throws {
         for _ in 0..<200 {
@@ -270,14 +278,47 @@ struct LocalGameServerChecks {
         try require(mirrorWrite.statusCode == 200, "Mirrored save write succeeds")
         let (_, bakWrite) = try await request("/save/file3.rpgsave.bak", method: "PUT", body: "bak-data", session: mirrorSession)
         try require(bakWrite.statusCode == 200, "Backup write succeeds")
-        try await Task.sleep(nanoseconds: 200_000_000)
         let mirroredFile = root.appendingPathComponent("save/file3.rpgsave")
-        try require(try String(contentsOf: mirroredFile, encoding: .utf8) == "mirrored-data", "Mirror writes save back to source folder")
+        try await waitForDisk("Mirror writes save back to source folder") {
+            (try? Data(contentsOf: mirroredFile)) == Data("mirrored-data".utf8)
+        }
         try require(!fm.fileExists(atPath: root.appendingPathComponent("save/file3.rpgsave.bak").path), "Do not mirror .bak files into source folder")
         let (_, mirrorDelete) = try await request("/save/file3.rpgsave", method: "DELETE", session: mirrorSession)
         try require(mirrorDelete.statusCode == 200, "Mirrored save delete succeeds")
-        try await Task.sleep(nanoseconds: 200_000_000)
-        try require(!fm.fileExists(atPath: mirroredFile.path), "Mirror removes deleted save from source folder")
+        try await waitForDisk("Mirror removes deleted save from source folder") { !fm.fileExists(atPath: mirroredFile.path) }
+
+        let fresh = root.appendingPathComponent("external/www", isDirectory: true)
+        try fm.createDirectory(at: fresh, withIntermediateDirectories: true)
+        let local = root.appendingPathComponent("fresh-private", isDirectory: true)
+        try await start(server, root: fresh, saves: local, mirror: true)
+        try await waitForServer(server)
+        let freshSession = try await bootstrap()["session"] as! String
+        let folder = fresh.appendingPathComponent("save", isDirectory: true)
+        let slot = folder.appendingPathComponent("file1.rpgsave")
+        let (_, firstWrite) = try await request("/save/file1.rpgsave", method: "PUT", body: "first", session: freshSession)
+        try require(firstWrite.statusCode == 200, "First save is accepted before a source save directory exists")
+        try await waitForDisk("Create missing source save folder and slot") { (try? String(contentsOf: slot, encoding: .utf8)) == "first" }
+
+        // Force a real write failure even on a runner that can bypass POSIX permissions.
+        let blockedSlot = folder.appendingPathComponent("file4.rpgsave", isDirectory: true)
+        try fm.createDirectory(at: blockedSlot, withIntermediateDirectories: false)
+        try Data("keep".utf8).write(to: blockedSlot.appendingPathComponent("child"))
+        for value in ["old", "latest"] {
+            let (_, response) = try await request("/save/file4.rpgsave", method: "PUT", body: value, session: freshSession)
+            try require(response.statusCode == 200, "A provider failure must preserve private save success")
+        }
+        _ = try await request("/save/file1.rpgsave", method: "PUT", body: "after failure", session: freshSession)
+        try await waitForDisk("Later mirror completes after failed writes") { (try? String(contentsOf: slot, encoding: .utf8)) == "after failure" }
+        let marker = local.appendingPathComponent(".pending-source/file4.rpgsave")
+        try require(fm.fileExists(atPath: marker.path), "Failed mirror survives shutdown")
+        try require(try String(contentsOf: local.appendingPathComponent("file4.rpgsave"), encoding: .utf8) == "latest", "Keep latest private slot")
+        try fm.removeItem(at: blockedSlot)
+        try await start(server, root: fresh, saves: local, mirror: true)
+        try await waitForServer(server)
+        try await waitForDisk("Relaunch replays latest pending slot and acknowledges it") {
+            (try? String(contentsOf: folder.appendingPathComponent("file4.rpgsave"), encoding: .utf8)) == "latest"
+                && !fm.fileExists(atPath: marker.path)
+        }
         print("PASS: LocalGameServer integration checks")
     }
 }

@@ -452,6 +452,22 @@
     const trackedCanvases = new Set();
     const seenCanvasObjects = new WeakSet();
     const tintCanvases = new WeakSet();
+    // PIXI 4's stock WebGL extractor returns a fresh CanvasRenderTarget for each
+    // readback. Custom extractors can return a pooled or shared surface.
+    const snapshotExtractors = new WeakMap();
+    window.__emuDrawWebGLSnapshot = (context, extract, texture) => {
+        const method = extract.canvas;
+        if (!snapshotExtractors.has(method)) {
+            const source = Function.prototype.toString.call(method);
+            snapshotExtractors.set(method, source.includes('var canvasBuffer = new core.CanvasRenderTarget(width, height);') &&
+                /return canvasBuffer\.canvas;\s*\}$/.test(source));
+        }
+        const canvas = method.call(extract, texture);
+        try { context.drawImage(canvas, 0, 0); }
+        finally {
+            if (snapshotExtractors.get(method)) canvas.width = canvas.height = 1;
+        }
+    };
     const particlePalettes = new WeakMap();
     // YEP's desktop optimization defaults all mobile devices to Canvas. Let
     // PIXI auto-detect only for the stock MV predicate. Honor plugin overrides.
@@ -501,7 +517,14 @@
         if (trackedCanvases.size >= maxTrackedCanvases) trackedCanvases.delete(trackedCanvases.values().next().value);
         trackedCanvases.add(new WeakRef(el));
     }
-    function hookCanvasCreation() {
+    function enableInlineVideo(element) {
+        if (element?.localName === 'video' && element.playsInline === false) {
+            element.playsInline = true;
+        }
+    }
+    // Parser-created autoplay videos can start without a JavaScript play() call.
+    document.addEventListener('loadstart', event => enableInlineVideo(event.target), true);
+    function hookElementCreation() {
         const proto = window.Document?.prototype;
         const target = proto && typeof proto.createElement === 'function' ? proto :
             (document && typeof document.createElement === 'function' ? document : null);
@@ -510,7 +533,7 @@
             const el = original.call(this, tagName, ...rest);
             if (typeof tagName === 'string' && tagName.toLowerCase() === 'canvas') {
                 registerCanvas(el);
-            }
+            } else enableInlineVideo(el);
             return el;
         });
     }
@@ -933,7 +956,10 @@
                     const bytes = w * h * 4;
                     canvasPixels += bytes;
                     const size = w + '×' + h;
-                    canvasSizes.set(size, (canvasSizes.get(size) || 0) + 1);
+                    const group = canvasSizes.get(size) || {size, count: 0, bytes: 0};
+                    group.count++;
+                    group.bytes += bytes;
+                    canvasSizes.set(size, group);
                     if (tintCanvases.has(c)) { tintCanvasCount++; tintCanvasBytes += bytes; }
                 }
             };
@@ -1052,8 +1078,8 @@
             canvasCount,
             canvasPixelMiB: Math.round(canvasPixels / 1048576),
             tintCanvasCount, tintCanvasMiB: Math.round(tintCanvasBytes / 1048576),
-            commonCanvasSizes: [...canvasSizes].sort((a, b) => b[1] - a[1]).slice(0, 3)
-                .map(([size, count]) => size + ' ' + count + '张').join('、'),
+            commonCanvasSizes: [...canvasSizes.values()].sort((a, b) => b.bytes - a.bytes).slice(0, 3)
+                .map(g => g.size + ' ' + g.count + '张/' + (g.bytes / 1048576).toFixed(1) + 'MiB').join('、'),
             videoCount, videoPlaying, videoMiB, videos,
             gpuExtraTextures: gpuExtraCount, gpuExtraMiB,
             emitterCount, particleCount, loadedFonts,
@@ -1077,7 +1103,7 @@
                     rendererName(), `估算 ~${d.webkitEstMiB} MiB`,
                     `GPU纹理 ${d.gpuTextureCount}张(~${d.gpuTextureMiB} MiB)`,
                     `FBO ${d.filterFboCount}个(~${d.filterFboMiB} MiB)`,
-                    `画布 ${d.canvasCount}个(~${d.canvasPixelMiB} MiB)，其中染色 ${d.tintCanvasCount}张(~${d.tintCanvasMiB} MiB)，常见尺寸 ${d.commonCanvasSizes || '无'}`,
+                    `画布 ${d.canvasCount}个(~${d.canvasPixelMiB} MiB)，其中染色 ${d.tintCanvasCount}张(~${d.tintCanvasMiB} MiB)，占用最高的尺寸 ${d.commonCanvasSizes || '无'}`,
                     `贴图缓存 ${d.cachedImages}张(~${d.pixelMiB} MiB, 锁${d.reserved})`,
                     `粒子 ${d.emitterCount}/${d.particleCount}`, `字体 ${d.loadedFonts}`, `${d.scene}(Map:${mapId})`
                 ].join(' | ');
@@ -2119,7 +2145,7 @@
     }
 
     function install() {
-        hookCanvasCreation();
+        hookElementCreation();
         wrap(window.Game_Event?.prototype, 'drill_EMS_setupMutiSwitch', original => function (...args) {
             // Legacy Drill EMS initializes only in the constructor, which JsonEx
             // does not rerun when restoring events from older saves.
@@ -2181,6 +2207,7 @@
         });
         wrap(window.HTMLMediaElement?.prototype, 'play', original => function (...args) {
             const media = this;
+            enableInlineVideo(media);
             const source = this.currentSrc || this.src || '';
             const caller = new Error('媒体播放调用位置').stack;
             const result = original.apply(this, args);

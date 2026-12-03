@@ -16,7 +16,7 @@ final class GameLibraryManager: ObservableObject {
     private let sandboxIDsKey = "com.emu.sandbox_game_ids_v1"
     private let directoryOverride: URL?
     private let defaults: UserDefaults
-    private var activeSecurityScopedURL: URL?
+    private(set) var activeSecurityScopedURL: URL?
     
     private var gamesDirectoryURL: URL {
         if let directoryOverride { return directoryOverride }

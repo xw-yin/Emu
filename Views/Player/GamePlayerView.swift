@@ -196,7 +196,8 @@ struct GamePlayerView: View {
         
         let saveDirectory = game.isExternalStorage ? GameLibraryManager.privateSaveDirectory(for: game) : nil
         LocalGameServer.shared.start(serving: rootURL, saveDirectory: saveDirectory,
-                                     mirrorSavesToSource: game.isExternalStorage && mirrorSavesToSource) { result in
+                                     mirrorSavesToSource: game.isExternalStorage && mirrorSavesToSource,
+                                     securityScopedFolder: GameLibraryManager.shared.activeSecurityScopedURL) { result in
             guard !didCleanup else { return }
             if case .failure(let error) = result {
                 let msg = "本地服务启动失败: \(error.localizedDescription)"

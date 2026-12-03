@@ -19,7 +19,12 @@ struct GameWebKitChecks {
         try fm.createDirectory(at: root.appendingPathComponent("save"), withIntermediateDirectories: true)
         defer { LocalGameServer.shared.stop(); try? fm.removeItem(at: root) }
         try Data("{\"system\":{\"ready\":true}}".utf8).write(to: root.appendingPathComponent("save/file1.rpgsave"))
-        try Data("<html><body>startup check</body></html>".utf8).write(to: root.appendingPathComponent("index.html"))
+        let page = """
+        <html><body><script>
+        window.inlineVideoAtStartup = document.createElement('video').hasAttribute('playsinline');
+        </script></body></html>
+        """
+        try Data(page.utf8).write(to: root.appendingPathComponent("index.html"))
         var preparation: Result<Void, Error>?
         LocalGameServer.shared.start(serving: root) { preparation = $0 }
         try wait { preparation != nil }
@@ -38,6 +43,7 @@ struct GameWebKitChecks {
         try wait { web.url != nil && !web.isLoading }
         var result: Result<Any, Error>?
         web.evaluateJavaScript("""
+            if (!window.inlineVideoAtStartup) throw new Error('Plugin video missing inline playback before first load');
             window.LZString = {compressToBase64: value => value};
             window.StorageManager = {load() {}, save() {}, localFilePath() {}};
             window.__emuInstallRuntime();

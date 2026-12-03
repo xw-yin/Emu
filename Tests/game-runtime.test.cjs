@@ -373,6 +373,34 @@ test('known malformed sleep expression is repaired without mutating event data o
     assert.equal(interpreter._params, params);
 });
 
+test('game and plugin videos stay inline before load, autoplay and direct play', () => {
+    const env = environment();
+    const result = Promise.resolve();
+    class Media {
+        constructor(tag) { this.localName = tag.toLowerCase(); }
+        play() {
+            if (this.localName === 'video') assert.equal(this.playsInline, true);
+            return result;
+        }
+    }
+    class Video extends Media {
+        constructor() { super('video'); this.playsInline = false; }
+    }
+    env.ctx.HTMLMediaElement = Media;
+    env.ctx.document.createElement = tag => tag.toLowerCase() === 'video' ? new Video() : new Media(tag);
+    env.ctx.__emuInstallRuntime();
+    const video = env.ctx.document.createElement('VIDEO');
+    assert.equal(video.playsInline, true);
+    video.playsInline = false;
+    assert.equal(video.play(), result);
+    const markupVideo = new Video();
+    for (const listener of env.events.get('loadstart')) listener({target: markupVideo});
+    assert.equal(markupVideo.playsInline, true);
+    const audio = env.ctx.document.createElement('audio');
+    assert.equal(audio.play(), result);
+    assert.equal('playsInline' in audio, false);
+});
+
 test('media observer classifies cancellations and preserves rejected play promises for callers', async () => {
     const env = environment();
     env.ctx.HTMLMediaElement = function () {};
@@ -1419,6 +1447,41 @@ test('YEP mobile heuristic permits automatic rendering while custom canvas polic
     assert.equal(ctx.__emuPreferMVCanvas(manager), true);
     manager.forceCanvas = false;
     assert.equal(ctx.__emuPreferMVCanvas(manager), false);
+});
+
+test('snapshot copies full-sized pixels before releasing the stock extraction surface and preserves custom surfaces', () => {
+    const {ctx} = environment();
+    const width = 800, height = 600;
+    const core = {CanvasRenderTarget: class {
+        constructor(width, height) { this.canvas = {width, height}; }
+    }};
+    const extract = {canvas() {
+        var canvasBuffer = new core.CanvasRenderTarget(width, height);
+        return canvasBuffer.canvas;
+    }};
+    let copied;
+    const destination = {drawImage(source, x, y) {
+        assert.deepEqual([source.width, source.height, x, y], [800, 600, 0, 0]);
+        copied = source;
+    }};
+    ctx.__emuDrawWebGLSnapshot(destination, extract, {});
+    assert.deepEqual(copied, {width: 1, height: 1});
+    const shared = {width, height};
+    ctx.__emuDrawWebGLSnapshot(destination, {canvas: () => shared}, {});
+    assert.equal(copied, shared);
+    assert.deepEqual(shared, {width, height});
+});
+
+test('canvas breakdown ranks aggregate bytes including repeated surfaces', () => {
+    const {ctx} = environment();
+    ctx.SceneManager = {};
+    ctx.document.createElement = () => ({width: 128, height: 64});
+    ctx.__emuInstallRuntime();
+    const canvases = Array.from({length: 12}, () => ctx.document.createElement('canvas'));
+    Object.assign(canvases[0], {width: 1024, height: 1024});
+    Object.assign(canvases[1], {width: 768, height: 1024});
+    Object.assign(canvases[2], {width: 768, height: 1024});
+    assert.equal(ctx.__emuMemoryDiag().commonCanvasSizes, '768×1024 2张/6.0MiB、1024×1024 1张/4.0MiB、128×64 9张/0.3MiB');
 });
 
 test('Canvas particle gradients have bounded tint variants and the ledger counts shared surfaces once', () => {

@@ -16,6 +16,17 @@ final class LocalGameServer: ObservableObject {
     private var rootDirectoryURL: URL?
     private var persistentSaveDirectory: URL?
     private var mirrorSavesToSource = false
+    // The bookmark belongs to the folder picked by the user, which can be above www.
+    // Keep a separate access count until the last queued mirror using it finishes.
+    private final class FolderAccess {
+        let url: URL
+        init?(_ url: URL) {
+            guard url.startAccessingSecurityScopedResource() else { return nil }
+            self.url = url
+        }
+        deinit { url.stopAccessingSecurityScopedResource() }
+    }
+    private var mirrorAccess: FolderAccess?
     private var sessionID = UUID()
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     // 使用高速串行队列（遵循 Apple Network.framework 对单连接串行化的严格要求，杜绝死锁与丢包）
@@ -45,16 +56,19 @@ final class LocalGameServer: ObservableObject {
     
     /// Prepare external files off the UI thread, then publish listener state on main.
     func start(serving directoryURL: URL, saveDirectory: URL? = nil, mirrorSavesToSource: Bool = false,
+               securityScopedFolder: URL? = nil,
                completion: @escaping (Result<Void, Error>) -> Void) {
         stop()
         lastError = nil
         let generation = startupGeneration
+        let access = mirrorSavesToSource ? securityScopedFolder.flatMap { FolderAccess($0) } : nil
         GameLogManager.shared.reset()
         GameLogManager.shared.log("正在准备本地环境与资源索引...")
         queue.async {
             let result = Result<Void, Error> {
                 self.rootDirectoryURL = directoryURL
                 self.mirrorSavesToSource = (saveDirectory != nil) && mirrorSavesToSource
+                self.mirrorAccess = access
                 let encKey = self.loadEncryptionKey(root: directoryURL)
                 self.cacheLock.lock()
                 self.sharedRootURL = directoryURL
@@ -78,6 +92,9 @@ final class LocalGameServer: ObservableObject {
                         try Data("1".utf8).write(to: marker, options: .atomic)
                     }
                     self.persistentSaveDirectory = destination
+                    if self.mirrorSavesToSource {
+                        self.retryPendingMirrors(in: destination, root: directoryURL)
+                    }
                 }
             }
             DispatchQueue.main.async {
@@ -89,7 +106,7 @@ final class LocalGameServer: ObservableObject {
                     try result.get()
                     if saveDirectory != nil {
                         GameLogManager.shared.log(mirrorSavesToSource
-                            ? "外部游戏存档已使用 App 内独立目录，并同步写回游戏源目录"
+                            ? "存档写回已开启，目标：\(directoryURL.lastPathComponent)/save"
                             : "外部游戏存档已使用 App 内独立目录，原游戏文件保持不变")
                     }
                     try self.startListener(preferredPort: 8080)
@@ -175,6 +192,7 @@ final class LocalGameServer: ObservableObject {
             self.rootDirectoryURL = nil
             self.persistentSaveDirectory = nil
             self.mirrorSavesToSource = false
+            self.mirrorAccess = nil
             for connection in self.connections.values { connection.cancel() }
             self.connections.removeAll()
         }
@@ -602,49 +620,126 @@ final class LocalGameServer: ObservableObject {
         return contained(url, in: persistentSaveDirectory ?? root) ? url : nil
     }
 
-    private func sourceSaveURL(path: String, root: URL) -> URL? {
-        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 3, parts[0].isEmpty, parts[1] == "save" else { return nil }
-        let name = String(parts[2])
-        // 不同步临时 .bak 备份文件，避免污染源目录
-        guard isSaveName(name), !name.lowercased().hasSuffix(".bak") else { return nil }
-        let directory = resolveCaseInsensitiveFile(root: root, relativePath: "save") ?? root.appendingPathComponent("save")
-        let url = resolveCaseInsensitiveFile(root: directory, relativePath: name) ?? directory.appendingPathComponent(name)
-        return contained(url, in: root) ? url : nil
+    private func isMirroredSave(_ name: String) -> Bool {
+        isSaveName(name) && !name.lowercased().hasSuffix(".bak")
     }
 
-    private func mirrorSaveToSource(path: String, body: Data?) {
-        guard mirrorSavesToSource, persistentSaveDirectory != nil,
-              let root = rootDirectoryURL,
-              let sourceURL = sourceSaveURL(path: path, root: root) else { return }
-        mirrorQueue.async {
-            var coordinationError: NSError?
-            var writeError: Error?
-            let fm = FileManager.default
-            if let body {
-                NSFileCoordinator().coordinate(writingItemAt: sourceURL, options: .forReplacing, error: &coordinationError) { target in
-                    do {
-                        try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try body.write(to: target, options: .atomic)
-                    } catch {
-                        writeError = error
-                    }
-                }
-            } else {
-                NSFileCoordinator().coordinate(writingItemAt: sourceURL, options: .forDeleting, error: &coordinationError) { target in
-                    do {
-                        if fm.fileExists(atPath: target.path) {
-                            try fm.removeItem(at: target)
-                        }
-                    } catch {
-                        writeError = error
-                    }
+    private func retryPendingMirrors(in saves: URL, root: URL) {
+        let pending = saves.appendingPathComponent(".pending-source", isDirectory: true)
+        do {
+            for marker in try FileManager.default.contentsOfDirectory(at: pending, includingPropertiesForKeys: nil)
+                where isMirroredSave(marker.lastPathComponent) {
+                let name = marker.lastPathComponent
+                do {
+                    guard let local = saveURL(path: "/save/" + name) else { throw CocoaError(.fileReadNoPermission) }
+                    let token = try String(contentsOf: marker, encoding: .utf8)
+                    scheduleMirror(marker: marker, token: token, local: local, root: root)
+                } catch {
+                    GameLogManager.shared.log("读取待写回记录失败：\(name)（\(error.localizedDescription)）", level: .warning)
                 }
             }
-            if let err = coordinationError ?? writeError {
-                GameLogManager.shared.log("存档同步写回源目录失败（App 内存档已安全保存）\(path): \(err.localizedDescription)", level: .warning)
+        } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+            // No outstanding writes.
+        } catch {
+            GameLogManager.shared.log("读取待写回存档失败：\(error.localizedDescription)", level: .warning)
+        }
+    }
+
+    // Called on the server queue, before acknowledging the private save to JS.
+    // Only the filename, operation and revision are journalled; the private file holds the bytes.
+    private func recordMirror(local: URL, deleting: Bool) throws {
+        guard let saves = persistentSaveDirectory, let root = rootDirectoryURL,
+              isMirroredSave(local.lastPathComponent) else { return }
+        let pending = saves.appendingPathComponent(".pending-source", isDirectory: true)
+        let marker = pending.appendingPathComponent(local.lastPathComponent.lowercased())
+        guard mirrorSavesToSource else {
+            // A private-only change supersedes an older failed mirror for this slot.
+            if FileManager.default.fileExists(atPath: marker.path) { try FileManager.default.removeItem(at: marker) }
+            return
+        }
+        try FileManager.default.createDirectory(at: pending, withIntermediateDirectories: true)
+        let token = (deleting ? "delete " : "write ") + UUID().uuidString
+        try Data(token.utf8).write(to: marker, options: .atomic)
+        scheduleMirror(marker: marker, token: token, local: local, root: root)
+    }
+
+    private func scheduleMirror(marker: URL, token: String, local: URL, root: URL) {
+        let access = mirrorAccess
+        mirrorQueue.async {
+            defer { withExtendedLifetime(access) {} }
+            func isCurrent() throws -> Bool {
+                do { return try String(contentsOf: marker, encoding: .utf8) == token }
+                catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                    return false
+                }
+            }
+            do {
+                let deleting = token.hasPrefix("delete ")
+                guard deleting || token.hasPrefix("write ") else { throw CocoaError(.fileReadCorruptFile) }
+                // A later write/delete can supersede this one before the provider is ready.
+                // Snapshot the private bytes and revision together on the save queue.
+                let snapshot: (current: Bool, data: Data?) = try self.queue.sync {
+                    guard try isCurrent() else { return (false, nil) }
+                    let bytes = deleting ? nil : try Data(contentsOf: local)
+                    return (true, bytes)
+                }
+                guard snapshot.current else { return }
+                let path = try self.writeSourceSave(named: local.lastPathComponent, data: snapshot.data, root: root)
+                try self.queue.sync {
+                    guard try isCurrent() else { return }
+                    try FileManager.default.removeItem(at: marker)
+                    if local.lastPathComponent.lowercased().hasPrefix("file") {
+                        GameLogManager.shared.log((deleting ? "已从游戏目录删除存档：" : "存档已写回游戏目录：") + path, level: .success)
+                    }
+                }
+            } catch {
+                GameLogManager.shared.log("游戏目录写回失败，已保留待办，下次打开游戏重试：\(local.lastPathComponent)（\(error.localizedDescription)）", level: .warning)
             }
         }
+    }
+
+    private func writeSourceSave(named name: String, data: Data?, root: URL) throws -> String {
+        let fm = FileManager.default
+        // Coordinate an existing parent so providers can create both a new save folder
+        // and the first slot. Resolve names again inside the accessor, using its URL.
+        let existing = resolveCaseInsensitiveFile(root: root, relativePath: "save")
+        let parent = existing ?? root
+        guard contained(parent, in: root) else { throw CocoaError(.fileWriteNoPermission) }
+        var coordinationError: NSError?
+        var result: Result<String, Error>?
+        NSFileCoordinator().coordinate(writingItemAt: parent, options: [], error: &coordinationError) { writable in
+            result = Result {
+                let folder: URL
+                if existing != nil {
+                    folder = writable
+                } else {
+                    folder = self.resolveCaseInsensitiveFile(root: writable, relativePath: "save")
+                        ?? writable.appendingPathComponent("save", isDirectory: true)
+                }
+                guard self.contained(folder, in: writable) else { throw CocoaError(.fileWriteNoPermission) }
+                if data != nil && !fm.fileExists(atPath: folder.path) {
+                    try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+                }
+                let entries: [String]
+                do { entries = try fm.contentsOfDirectory(atPath: folder.path) }
+                catch let error as NSError where data == nil && error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+                    return folder.lastPathComponent + "/" + name
+                }
+                let match = entries.first { $0.caseInsensitiveCompare(name) == .orderedSame }
+                let file = folder.appendingPathComponent(match ?? name)
+                guard self.contained(file, in: folder) else { throw CocoaError(.fileWriteNoPermission) }
+                if let data {
+                    try data.write(to: file, options: .atomic)
+                } else if match != nil {
+                    guard try file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory != true else { throw CocoaError(.fileWriteNoPermission) }
+                    try fm.removeItem(at: file)
+                }
+                return root.lastPathComponent + "/" + folder.lastPathComponent + "/" + file.lastPathComponent
+            }
+        }
+        if let error = coordinationError { throw error }
+        guard let result else { throw CocoaError(.fileWriteUnknown) }
+        return try result.get()
     }
 
     private func handleSaveWrite(path: String, body: Data, connection: NWConnection) {
@@ -655,7 +750,11 @@ final class LocalGameServer: ObservableObject {
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try body.write(to: url, options: .atomic)
-            mirrorSaveToSource(path: path, body: body)
+            try recordMirror(local: url, deleting: false)
+            if persistentSaveDirectory == nil, let root = rootDirectoryURL,
+               url.lastPathComponent.lowercased().hasPrefix("file"), isMirroredSave(url.lastPathComponent) {
+                GameLogManager.shared.log("存档已写入游戏目录：\(root.lastPathComponent)\(path)", level: .success)
+            }
             sendResponse(connection: connection, statusCode: 200, headers: [:], body: Data("OK".utf8))
         } catch {
             GameLogManager.shared.log("存档写入失败 \(path): \(error.localizedDescription)", level: .error)
@@ -670,7 +769,7 @@ final class LocalGameServer: ObservableObject {
         }
         do {
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-            mirrorSaveToSource(path: path, body: nil)
+            try recordMirror(local: url, deleting: true)
             sendResponse(connection: connection, statusCode: 200, headers: [:], body: Data("OK".utf8))
         } catch {
             GameLogManager.shared.log("存档删除失败 \(path): \(error.localizedDescription)", level: .error)
@@ -771,7 +870,7 @@ final class LocalGameServer: ObservableObject {
             "drill_eventmutiswitch.js", "yep_x_coreupdatesopt.js", "ocram_audio_ex.js"
         ].contains(scriptName)
         let needsAdapter = installsRuntime || [
-            "drill_coreofactionsequence.js", "drill_dialogcharouterglow.js",
+            "rpg_core.js", "drill_coreofactionsequence.js", "drill_dialogcharouterglow.js",
             "mpp_choiceex.js", "drill_titletiledgif.js"
         ].contains(scriptName)
         var fileData = Data()
@@ -783,6 +882,24 @@ final class LocalGameServer: ObservableObject {
             }
         }
 
+        if ["rpg_core.js", "yep_x_coreupdatesopt.js"].contains(scriptName),
+           let source = String(data: fileData, encoding: .utf8) {
+            // Only adapt the known synchronous MV snap and blur sequences. Keep borrowed
+            // CanvasRenderer targets intact. YEP defines Bitmap.snap again after the core.
+            let snapshot = #"if \(Graphics\.isWebGL\(\)\) \{\s*canvas = Graphics\._renderer\.extract\.canvas\(renderTexture\);\s*\} else \{\s*canvas = renderTexture\.baseTexture\._canvasRenderTarget\.canvas;\s*\}\s*context\.drawImage\(canvas, 0, 0\);"#
+            let draw = """
+            if (Graphics.isWebGL() && window.__emuDrawWebGLSnapshot) {
+                window.__emuDrawWebGLSnapshot(context, Graphics._renderer.extract, renderTexture);
+            } else {
+                canvas = Graphics.isWebGL() ? Graphics._renderer.extract.canvas(renderTexture) : renderTexture.baseTexture._canvasRenderTarget.canvas;
+                context.drawImage(canvas, 0, 0);
+            }
+            """
+            let blurPassEnd = #"(Bitmap\.prototype\.blur = function\(\) \{\s*for \(var i = 0; i < 2; i\+\+\) \{[^{}]*var tempCanvas = document\.createElement\('canvas'\);[^{}]*for \(var y = 0; y < 3; y\+\+\) \{\s*for \(var x = 0; x < 3; x\+\+\) \{\s*context\.drawImage\(tempCanvas, x, y, w, h, 0, 0, w, h\);\s*\}\s*\}\s*context\.restore\(\);)"#
+            let adapted = source.replacingOccurrences(of: snapshot, with: draw, options: .regularExpression)
+                .replacingOccurrences(of: blurPassEnd, with: "$1\n        tempCanvas.width = tempCanvas.height = 1;", options: .regularExpression)
+            fileData = Data(adapted.utf8)
+        }
         // Install synchronously after the managers and core audio/update plugins are defined.
         if scriptName == "yep_x_coreupdatesopt.js", let source = String(data: fileData, encoding: .utf8) {
             // Keep YEP's explicit canvas/webgl switches and custom renderer policies.
