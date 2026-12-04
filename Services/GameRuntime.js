@@ -1511,8 +1511,11 @@
                 return result;
             });
             wrap(window.Bitmap.prototype, '_onError', original => function (...args) {
+                const failedUrl = this?._url || this?.url || this?._image?.src || '';
                 revokeBitmapBlob(this);
-                return original.apply(this, args);
+                const result = original.apply(this, args);
+                recoverMissingBitmap(this, failedUrl);
+                return result;
             });
         }
 
@@ -1904,7 +1907,22 @@
                 }
             }
         } else if (event === 'error') {
-            log('warning', '[原生音频] ' + (payload.message || ('加载失败: ' + wa._url)) + '，正在自动回退至 WebAudio');
+            const msg = String(payload.message || '');
+            const isMissingFile = /无法找到|not found|no such file|404/i.test(msg);
+            if (isMissingFile) {
+                const url = wa._url || wa.url || '(未知音频)';
+                nativeAudioMap.delete(id);
+                postNativeAudio({action: 'destroy', id});
+                delete wa.__emuAudioId;
+                wa._emuPendingPlay = null;
+                wa._emuPendingFadeIn = null;
+                wa._emuPendingFadeTo = null;
+                wa._emuPlaying = false;
+                wa._emuError = false;
+                recoverMissingAudio(wa, url);
+                return;
+            }
+            log('warning', '[原生音频] ' + (msg || ('加载失败: ' + wa._url)) + '，正在自动回退至 WebAudio');
             // A graph/start error can arrive after ready consumed the queued play.
             const offset = Number.isFinite(payload.offset) ? payload.offset : wa._emuStartOffset;
             const pendingPlay = wa._emuPendingPlay || (wa._emuPlaying ? {loop: wa._emuLoop, offset} : null);
@@ -1951,8 +1969,8 @@
                     restoringWebAudio.delete(wa);
                 }
             }
-            wa._hasError = true;
-            wa._emuError = true;
+            wa._emuError = false;
+            recoverMissingAudio(wa, url || '(未知音频)');
         }
     };
 
@@ -2144,6 +2162,159 @@
         }
     }
 
+    // MARK: - 丢失资源容错（跳过缺失的图片/音频/视频，避免 RPG Maker 弹窗中断游戏）
+    const missingResourceLogged = new Set();
+    function formatMissingUrl(url) {
+        const raw = String(url || '').trim();
+        if (!raw) return '(未知资源)';
+        const stripped = raw.replace(/^https?:\/\/[^/]+\//i, '');
+        try { return decodeURIComponent(stripped); } catch (_) { return stripped; }
+    }
+    function logMissingResource(kind, url) {
+        const display = formatMissingUrl(url);
+        const key = kind + ':' + display;
+        if (missingResourceLogged.has(key)) return;
+        if (missingResourceLogged.size >= 500) missingResourceLogged.clear();
+        missingResourceLogged.add(key);
+        log('warning', '[资源容错] 跳过丢失的' + kind + '资源: ' + display);
+    }
+    function isSkippableMediaUrl(url) {
+        if (typeof url !== 'string' || !url) return false;
+        const clean = url.replace(/^https?:\/\/[^/]+\//i, '');
+        return /^(?:img|audio|movies|fonts)\//i.test(clean) ||
+            /\.(?:png|jpe?g|webp|gif|bmp|rpgmvp|png_|ogg|m4a|wav|mp3|rpgmvo|rpgmvm|ogg_|m4a_|mp4|webm|ogv|ttf|otf|woff2?)(?:$|[?#])/i.test(clean);
+    }
+    function recoverMissingBitmap(bitmap, fallbackUrl) {
+        if (!bitmap || typeof bitmap !== 'object') return;
+        const url = fallbackUrl || bitmap._url || bitmap.url || bitmap._image?.src || '(未知图片)';
+        logMissingResource('图片', url);
+        bitmap._hasError = false;
+        bitmap._isLoading = false;
+        if ('_loadingState' in bitmap || bitmap._loadingState !== undefined) {
+            bitmap._loadingState = 'loaded';
+        }
+        bitmap._image = null;
+        bitmap.__emuMissing = true;
+        if (!bitmap._canvas && !bitmap.__canvas) {
+            if (typeof bitmap._createCanvas === 'function') {
+                try { bitmap._createCanvas(1, 1); } catch (_) {}
+            } else if (typeof document?.createElement === 'function') {
+                try {
+                    const c = document.createElement('canvas');
+                    c.width = 1;
+                    c.height = 1;
+                    bitmap.__canvas = c;
+                    bitmap._canvas = c;
+                } catch (_) {}
+            }
+        }
+        try { (bitmap.__baseTexture || bitmap._baseTexture)?.update?.(); } catch (_) {}
+        if (typeof bitmap._callLoadListeners === 'function') {
+            try { bitmap._callLoadListeners(); } catch (_) {}
+        } else if (Array.isArray(bitmap._loadListeners)) {
+            while (bitmap._loadListeners.length > 0) {
+                const fn = bitmap._loadListeners.shift();
+                try { fn?.(bitmap); } catch (_) {}
+            }
+        }
+    }
+    function recoverMissingAudio(audio, fallbackUrl) {
+        if (!audio || typeof audio !== 'object') return;
+        const url = fallbackUrl || audio._url || audio.url || '(未知音频)';
+        logMissingResource('音频', url);
+        audio._hasError = false;
+        if (audio._state === 'error') audio._state = 'none';
+        audio.__emuMissing = true;
+        if (Array.isArray(audio._loadListeners)) audio._loadListeners.length = 0;
+    }
+    function installMissingResourceGuard() {
+        // 1. 图片容错（MZ Bitmap.checkError / ImageManager.throwLoadError）
+        if (window.Bitmap?.prototype) {
+            wrap(window.Bitmap.prototype, 'checkError', original => function (...args) {
+                if (typeof this.isError === 'function' && this.isError()) {
+                    recoverMissingBitmap(this);
+                    return;
+                }
+                return original.apply(this, args);
+            });
+        }
+        if (window.ImageManager) {
+            wrap(window.ImageManager, 'throwLoadError', () => function (bitmap) {
+                recoverMissingBitmap(bitmap);
+            });
+        }
+
+        // 2. 音频容错（WebAudio / AudioManager / Html5Audio）
+        if (window.WebAudio?.prototype) {
+            for (const method of ['_onError', '_onXhrError']) {
+                wrap(window.WebAudio.prototype, method, original => function (...args) {
+                    const result = original.apply(this, args);
+                    recoverMissingAudio(this);
+                    return result;
+                });
+            }
+        }
+        if (window.AudioManager) {
+            wrap(window.AudioManager, 'checkWebAudioError', () => function (webAudio) {
+                if (webAudio && typeof webAudio.isError === 'function' && webAudio.isError()) {
+                    recoverMissingAudio(webAudio);
+                }
+            });
+            wrap(window.AudioManager, 'throwLoadError', () => function (webAudio) {
+                recoverMissingAudio(webAudio);
+            });
+            wrap(window.AudioManager, 'checkErrors', original => function (...args) {
+                try {
+                    return original.apply(this, args);
+                } catch (error) {
+                    const msg = Array.isArray(error) ? String(error[1] || error[0] || '') : String(error?.message || error || '');
+                    if (Array.isArray(error) || /Failed to load|LoadError/i.test(msg)) {
+                        logMissingResource('音频', msg.replace(/^Failed to load:\s*/i, ''));
+                        return;
+                    }
+                    throw error;
+                }
+            });
+        }
+        if (window.Html5Audio) {
+            wrap(window.Html5Audio, '_onError', original => function (...args) {
+                const result = original.apply(this, args);
+                recoverMissingAudio(this);
+                return result;
+            });
+        }
+
+        // 3. 视频容错（MV Graphics._onVideoError / MZ Video._onError）
+        if (window.Graphics) {
+            wrap(window.Graphics, '_onVideoError', original => function (...args) {
+                logMissingResource('视频', this._video?.currentSrc || this._video?.src || '(未知视频)');
+                this._videoLoading = false;
+                try { original.apply(this, args); } catch (_) {}
+                try { this._updateVisibility?.(false); } catch (_) {}
+            });
+        }
+        if (window.Video) {
+            wrap(window.Video, '_onError', original => function (...args) {
+                logMissingResource('视频', this._element?.currentSrc || this._element?.src || '(未知视频)');
+                this._loading = false;
+                try { original.apply(this, args); } catch (_) {}
+                try { this._updateVisibility?.(false); } catch (_) {}
+            });
+        }
+
+        // 4. 兜底拦截 MV 1.5+ / MZ SceneManager.catchLoadError 中的媒体加载错误（保留核心 JSON 数据库错误）
+        if (window.SceneManager) {
+            wrap(window.SceneManager, 'catchLoadError', original => function (e) {
+                const url = Array.isArray(e) ? e[1] : (e?.url || '');
+                if (isSkippableMediaUrl(url)) {
+                    logMissingResource('媒体', url);
+                    return;
+                }
+                return original.call(this, e);
+            });
+        }
+    }
+
     function install() {
         hookElementCreation();
         wrap(window.Game_Event?.prototype, 'drill_EMS_setupMutiSwitch', original => function (...args) {
@@ -2164,6 +2335,7 @@
         installViewport();
         installMemoryOptimizer();
         installNativeAudio();
+        installMissingResourceGuard();
         const manager = window.SceneManager;
         // MV's stock scheduler does not retain its RAF handle. A hidden WKWebView
         // can retain the old callback, then resume() adds a second endless loop.
@@ -2297,6 +2469,7 @@
             installStorage();
             installMemoryOptimizer();
             installNativeAudio();
+            installMissingResourceGuard();
             log('info', '引擎开始启动: ' + (args[0]?.name || 'unknown'));
             return original.apply(this, args);
         });

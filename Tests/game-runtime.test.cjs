@@ -1643,3 +1643,89 @@ test('map effects defer the unused Drill renderer, restore render state, and bou
     assert.ok(Number.isFinite(em.maxParticles) && em.maxParticles >= 1);
     assert.ok(em._frequency > 0);
 });
+
+test('missing media resources are skipped with warning logs without interrupting the game', () => {
+    const env = environment();
+    const revoked = [];
+    let loadErrorPassed = null;
+    let videoVisible = true;
+    env.ctx.URL = {revokeObjectURL: url => revoked.push(url)};
+    env.ctx.Bitmap = function () {};
+    env.ctx.Bitmap.prototype = {
+        _createCanvas(w, h) { this.__canvas = {width: w, height: h}; },
+        _onLoad() {},
+        _onError() { this._loadingState = 'error'; this._hasError = true; },
+        isError() { return this._loadingState === 'error' || !!this._hasError; },
+        isReady() { return this._loadingState === 'loaded'; },
+        _callLoadListeners() {
+            while (this._loadListeners.length > 0) this._loadListeners.shift()(this);
+        }
+    };
+    env.ctx.WebAudio = function () {};
+    env.ctx.WebAudio.prototype = {
+        _onError() { this._hasError = true; this._state = 'error'; },
+        isError() { return !!this._hasError || this._state === 'error'; }
+    };
+    env.ctx.AudioManager = {
+        checkWebAudioError(wa) {
+            if (wa && wa.isError()) throw new Error('Failed to load: ' + wa._url);
+        },
+        checkErrors() {
+            throw new Error('Failed to load: audio/se/Missing.ogg');
+        }
+    };
+    env.ctx.Graphics = {
+        _video: {currentSrc: 'http://127.0.0.1:8080/movies/intro.mp4'},
+        _videoLoading: true,
+        _onVideoError() {},
+        _updateVisibility(v) { videoVisible = v; }
+    };
+    env.ctx.SceneManager = {
+        catchLoadError(e) { loadErrorPassed = e; }
+    };
+    env.ctx.__emuInstallRuntime();
+
+    // 1. Missing image recovers as 1x1 ready bitmap, fires listeners, revokes blob, and deduplicates log.
+    const bm = Object.create(env.ctx.Bitmap.prototype);
+    bm._url = 'img/pictures/%E7%BC%BA%E5%A4%B1.png';
+    bm._image = {src: 'blob:http://127.0.0.1/missing-1'};
+    let listenerCalled = 0;
+    bm._loadListeners = [() => listenerCalled++];
+    bm._onError();
+    assert.equal(bm.isError(), false);
+    assert.equal(bm.isReady(), true);
+    assert.equal(bm.__canvas.width, 1);
+    assert.equal(bm.__canvas.height, 1);
+    assert.equal(listenerCalled, 1);
+    assert.deepEqual(revoked, ['blob:http://127.0.0.1/missing-1']);
+    // Repeat error for same URL should not duplicate log.
+    bm._onError();
+    const imgLogs = env.logs.filter(l => l.level === 'warning' && l.message.includes('跳过丢失的图片资源: img/pictures/缺失.png'));
+    assert.equal(imgLogs.length, 1);
+
+    // 2. Missing audio clears error and does not throw in AudioManager.
+    const wa = Object.create(env.ctx.WebAudio.prototype);
+    wa._url = 'audio/bgm/MissingBgm.ogg';
+    wa._loadListeners = [() => {}];
+    wa._onError();
+    assert.equal(wa.isError(), false);
+    assert.equal(wa._loadListeners.length, 0);
+    wa._hasError = true;
+    assert.doesNotThrow(() => env.ctx.AudioManager.checkWebAudioError(wa));
+    assert.equal(wa._hasError, false);
+    assert.doesNotThrow(() => env.ctx.AudioManager.checkErrors());
+    assert.ok(env.logs.some(l => l.level === 'warning' && l.message.includes('跳过丢失的音频资源: audio/bgm/MissingBgm.ogg')));
+
+    // 3. Missing video clears loading state and hides video overlay.
+    env.ctx.Graphics._onVideoError();
+    assert.equal(env.ctx.Graphics._videoLoading, false);
+    assert.equal(videoVisible, false);
+    assert.ok(env.logs.some(l => l.level === 'warning' && l.message.includes('跳过丢失的视频资源: movies/intro.mp4')));
+
+    // 4. SceneManager.catchLoadError skips media URLs but preserves core database errors.
+    env.ctx.SceneManager.catchLoadError(['LoadError', 'img/faces/Actor1.png', () => {}]);
+    assert.equal(loadErrorPassed, null);
+    const dbErr = ['LoadError', 'data/System.json', () => {}];
+    env.ctx.SceneManager.catchLoadError(dbErr);
+    assert.equal(loadErrorPassed, dbErr);
+});
